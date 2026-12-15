@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Windows: Visual Studio generator, so no developer prompt is needed.
+          - name: Windows x64 / MSVC
+            os: windows-latest
+            cmake_args: -A x64
+          - name: Windows x64 / clang-cl
+            os: windows-latest
+            cmake_args: -A x64 -T ClangCL
+          - name: Windows arm64 / MSVC
+            os: windows-11-arm
+            cmake_args: -A ARM64
+          # Linux
+          - name: Linux x64 / GCC 10 (minimum)
+            os: ubuntu-22.04
+            packages: g++-10
+            cmake_args: -DCMAKE_C_COMPILER=gcc-10 -DCMAKE_CXX_COMPILER=g++-10
+          - name: Linux x64 / GCC
+            os: ubuntu-24.04
+            cmake_args: -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+          - name: Linux x64 / Clang
+            os: ubuntu-24.04
+            cmake_args: -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          - name: Linux arm64 / GCC
+            os: ubuntu-24.04-arm
+            cmake_args: -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+          - name: Linux x64 / Clang / ASan+UBSan (Debug)
+            os: ubuntu-24.04
+            build_type: Debug
+            cmake_args: -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DZR_SANITIZE=ON
+          # macOS
+          - name: macOS arm64 / AppleClang
+            os: macos-latest
+          - name: macOS x64 / AppleClang
+            os: macos-15-intel
+
+    env:
+      BUILD_TYPE: ${{ matrix.build_type || 'Release' }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install packages
+        if: matrix.packages
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.packages }}
+
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }}
+          -DZR_WARNINGS_AS_ERRORS=ON
+          ${{ matrix.cmake_args }}
+
+      - name: Build
+        run: cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 4
+
+      - name: Test
+        run: ctest --test-dir build --build-config ${{ env.BUILD_TYPE }} --output-on-failure
+
+      - name: Show SIMD targets
+        if: always()
+        shell: bash
+        run: |
+          exe=$(find build -name 'hwy_list_targets*' -type f -perm -u+x | head -n 1)
+          [ -n "$exe" ] && "$exe" || echo "hwy_list_targets not built"

@@ -1,0 +1,11 @@
+# Build trees
+/build*/
+/out/
+CMakeUserPresets.json
+
+# IDEs
+/.vs/
+/.vscode/
+/.idea/
+*.user
+.DS_Store
