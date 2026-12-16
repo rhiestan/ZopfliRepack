@@ -24,6 +24,7 @@ include(Dependencies)
 
 add_subdirectory(src)
 add_subdirectory(apps)
+add_subdirectory(tools)
 
 if(ZR_BUILD_TESTS)
     enable_testing()

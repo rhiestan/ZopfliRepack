@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cassert>
 
+#include "core/cost_model.hpp"
 #include "core/huffman.hpp"
 
 namespace zr {
@@ -110,10 +111,190 @@ void write_stored(BitWriter& out, std::span<const uint8_t> bytes, bool final) {
     } while (pos < bytes.size());
 }
 
-}  // namespace
+using CodeLengthCode = std::array<uint8_t, kNumCodeLengthSymbols>;
 
-DynamicHeader build_dynamic_header(const SymbolCounts& counts) {
-    DynamicHeader h;
+// Bits of the header part after BTYPE for the given items and code length code.
+uint64_t header_bits_of(const std::vector<CodeLengthItem>& items, const CodeLengthCode& cl,
+                        unsigned& hclen) {
+    hclen = kNumCodeLengthSymbols;
+    while (hclen > 4 && cl[kCodeLengthOrder[hclen - 1]] == 0) --hclen;
+    uint64_t bits = 5 + 5 + 4 + 3 * uint64_t{hclen};
+    for (const auto& item : items) bits += cl[item.symbol] + codelen_extra_bits(item.symbol);
+    return bits;
+}
+
+CodeLengthCode code_for(const std::vector<CodeLengthItem>& items) {
+    std::array<uint64_t, kNumCodeLengthSymbols> freqs{};
+    for (const auto& item : items) ++freqs[item.symbol];
+    CodeLengthCode cl{};
+    build_code_lengths(freqs, kMaxCodeLengthCodeBits, cl);
+    return cl;
+}
+
+// Cheapest run-length coding of `seq` under a given code length code
+// (shortest path over sequence positions). Symbols without a code are not used.
+// Returns false if the sequence cannot be coded with the available symbols.
+bool rle_optimal(std::span<const uint8_t> seq, const CodeLengthCode& cl,
+                 std::vector<CodeLengthItem>& items) {
+    const size_t n = seq.size();
+    struct Step {
+        uint32_t cost;
+        uint8_t len;  // sequence entries covered
+        CodeLengthItem item;
+    };
+    constexpr uint32_t kInf = UINT32_MAX;
+    std::vector<Step> best(n + 1, Step{kInf, 0, {0, 0}});
+    std::vector<uint16_t> run(n + 1, 0);  // equal values starting at i
+    for (size_t i = n; i-- > 0;) {
+        run[i] = static_cast<uint16_t>(i + 1 < n && seq[i + 1] == seq[i] ? run[i + 1] + 1 : 1);
+    }
+    auto relax = [&](size_t from, size_t len, uint32_t cost, uint8_t symbol, size_t extra) {
+        if (cost < best[from + len].cost) {
+            best[from + len] = {cost, static_cast<uint8_t>(len),
+                                {symbol, static_cast<uint8_t>(extra)}};
+        }
+    };
+    best[0].cost = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t here = best[i].cost;
+        if (here == kInf) continue;
+        const uint8_t v = seq[i];
+        if (cl[v]) relax(i, 1, here + cl[v], v, 0);
+        if (v == 0) {
+            const size_t max_run = std::min<size_t>(run[i], 138);
+            if (cl[17]) {
+                for (size_t r = 3; r <= std::min<size_t>(max_run, 10); ++r) {
+                    relax(i, r, here + cl[17] + 3, 17, r - 3);
+                }
+            }
+            if (cl[18]) {
+                for (size_t r = 11; r <= max_run; ++r) relax(i, r, here + cl[18] + 7, 18, r - 11);
+            }
+        }
+        // 16 repeats the previous length, whichever symbol produced it.
+        if (cl[16] && i > 0 && seq[i - 1] == v) {
+            for (size_t r = 3; r <= std::min<size_t>(run[i], 6); ++r) {
+                relax(i, r, here + cl[16] + 2, 16, r - 3);
+            }
+        }
+    }
+    if (best[n].cost == kInf) return false;
+    items.clear();
+    for (size_t t = n; t > 0; t -= best[t].len) items.push_back(best[t].item);
+    std::reverse(items.begin(), items.end());
+    return true;
+}
+
+// Finds a cheap header encoding of the code length sequence `seq`: the best
+// greedy run-length coding is improved by alternating between an optimal
+// coding for the current code length code and the code for that coding.
+// Finds a cheap header encoding of `seq`. With `quick`, only the plain greedy
+// run-length coding is tried (an estimate for ranking candidate codes).
+void encode_code_lengths(std::span<const uint8_t> seq, bool quick, DynamicHeader& h) {
+    std::vector<CodeLengthItem> items;
+    h.header_bits = UINT64_MAX;
+    auto consider = [&](const std::vector<CodeLengthItem>& candidate, const CodeLengthCode& cl) {
+        unsigned hclen = 0;
+        const uint64_t bits = header_bits_of(candidate, cl, hclen);
+        if (bits < h.header_bits) {
+            h.header_bits = bits;
+            h.hclen = hclen;
+            h.codelen_lengths = cl;
+            h.items = candidate;
+            return true;
+        }
+        return false;
+    };
+    if (quick) {
+        rle_code_lengths(seq, true, true, true, items);
+        consider(items, code_for(items));
+        return;
+    }
+    for (unsigned variant = 0; variant < 8; ++variant) {
+        rle_code_lengths(seq, variant & 1, variant & 2, variant & 4, items);
+        consider(items, code_for(items));
+    }
+    CodeLengthCode cl = h.codelen_lengths;
+    for (int round = 0; round < 4; ++round) {
+        if (!rle_optimal(seq, cl, items)) break;
+        cl = code_for(items);
+        if (!consider(items, cl)) break;
+    }
+}
+
+// Smoothing parameters: how far (in 1/4 bits of ideal code length) a symbol may
+// be from the stretch average to join it; and how long a gap of unused symbols
+// inside a stretch may be filled (0: never), provided the stretch's ideal code
+// length is at least zero_join_bits or its average count at most abs_tolerance
+// (only rare symbols are worth it). A symbol whose count is within
+// abs_tolerance of the average joins in any case, which merges rare symbols
+// into long runs.
+struct Smoothing {
+    int32_t tolerance_quarter_bits;
+    uint32_t max_zero_gap;
+    int32_t zero_join_bits;
+    uint64_t abs_tolerance;
+};
+
+// Evens out stretches of symbols with similar ideal code lengths
+// (log2(total / count)): they all get the stretch's average count, so they end
+// up with equal code lengths, which the header codes as runs. Short gaps of
+// unused symbols inside a stretch of rare symbols may be filled too: giving
+// them a code wastes a little code space but removes zeros that would break the
+// run. Long zero runs are not worth filling; codes 17 and 18 make them cheap.
+template <size_t N>
+void smooth_counts(const std::array<uint64_t, N>& in, size_t n, Smoothing sm,
+                   std::array<uint64_t, N>& out) {
+    out = in;
+    uint64_t total = 0;
+    for (size_t s = 0; s < n; ++s) total += in[s];
+    if (total == 0) return;
+    const int32_t log_total = log2_fixed(total);
+    const int32_t tolerance = sm.tolerance_quarter_bits * (kCostOneBit / 4);
+
+    size_t i = 0;
+    while (i < n) {
+        if (in[i] == 0) {
+            ++i;
+            continue;
+        }
+        uint64_t sum = in[i], used = 1;
+        size_t j = i + 1;
+        for (; j < n; ++j) {
+            const uint64_t avg = std::max<uint64_t>(1, sum / used);
+            const int32_t log_avg = log2_fixed(avg);
+            if (in[j] == 0) {
+                size_t gap = 1;
+                while (j + gap < n && in[j + gap] == 0) ++gap;
+                const bool rare = avg <= sm.abs_tolerance ||
+                                  log_total - log_avg >= sm.zero_join_bits * kCostOneBit;
+                if (gap > sm.max_zero_gap || j + gap == n || !rare) break;
+                j += gap - 1;  // the loop increment steps onto the next used symbol
+                continue;
+            }
+            const uint64_t abs_diff = in[j] > avg ? in[j] - avg : avg - in[j];
+            if (abs_diff <= sm.abs_tolerance) {
+                sum += in[j];
+                ++used;
+                continue;
+            }
+            const int32_t diff = log2_fixed(in[j]) - log_avg;
+            if (diff > tolerance || -diff > tolerance) break;
+            sum += in[j];
+            ++used;
+        }
+        while (in[j - 1] == 0) --j;  // a stretch does not end with unused symbols
+        if (j - i >= 4) {
+            const uint64_t avg = std::max<uint64_t>(1, (sum + used / 2) / used);
+            for (size_t k = i; k < j; ++k) out[k] = avg;
+        }
+        i = j;
+    }
+}
+
+// Code lengths for `counts` and the header encoding them (see
+// encode_code_lengths for `quick`).
+void build_header_for(const SymbolCounts& counts, bool quick, DynamicHeader& h) {
     build_code_lengths(std::span(counts.litlen).first(kNumUsableLitLenSymbols), kMaxCodeBits,
                        std::span(h.litlen_lengths).first(kNumUsableLitLenSymbols));
     build_code_lengths(std::span(counts.dist).first(kNumUsableDistSymbols), kMaxCodeBits,
@@ -134,31 +315,63 @@ DynamicHeader build_dynamic_header(const SymbolCounts& counts) {
 
     std::vector<uint8_t> seq(h.litlen_lengths.begin(), h.litlen_lengths.begin() + h.hlit);
     seq.insert(seq.end(), h.dist_lengths.begin(), h.dist_lengths.begin() + h.hdist);
+    encode_code_lengths(seq, quick, h);
+}
 
-    std::vector<CodeLengthItem> items;
-    h.header_bits = UINT64_MAX;
-    for (unsigned variant = 0; variant < 8; ++variant) {
-        rle_code_lengths(seq, variant & 1, variant & 2, variant & 4, items);
+}  // namespace
 
-        std::array<uint64_t, kNumCodeLengthSymbols> freqs{};
-        for (const auto& item : items) ++freqs[item.symbol];
-        std::array<uint8_t, kNumCodeLengthSymbols> cl_len{};
-        build_code_lengths(freqs, kMaxCodeLengthCodeBits, cl_len);
+DynamicHeader build_dynamic_header(const SymbolCounts& counts) {
+    // Candidate codes: the optimal one for the data, and codes built from
+    // smoothed counts, whose runs of equal lengths make a cheaper header.
+    // All are ranked with a quick header estimate; the best few get the full
+    // header search, and the one with the smallest header + data wins.
+    constexpr Smoothing kCandidates[] = {
+        {0, 0, 0, 0}, {2, 0, 0, 0}, {4, 0, 0, 0}, {4, 2, 7, 0}, {6, 4, 8, 0},
+        {0, 4, 99, 1}, {0, 8, 99, 2}, {2, 4, 99, 3}, {4, 8, 99, 4}, {4, 8, 99, 6},
+    };
+    constexpr size_t kNumCandidates = std::size(kCandidates);
+    constexpr size_t kFullSearches = 2;
 
-        unsigned hclen = kNumCodeLengthSymbols;
-        while (hclen > 4 && cl_len[kCodeLengthOrder[hclen - 1]] == 0) --hclen;
+    std::array<DynamicHeader, kNumCandidates> headers;
+    std::array<uint64_t, kNumCandidates> data;
+    std::array<size_t, kNumCandidates> order;
+    for (size_t c = 0; c < kNumCandidates; ++c) {
+        const Smoothing& sm = kCandidates[c];
+        SymbolCounts candidate = counts;
+        if (sm.tolerance_quarter_bits || sm.abs_tolerance) {
+            smooth_counts(counts.litlen, kNumUsableLitLenSymbols, sm, candidate.litlen);
+            smooth_counts(counts.dist, kNumUsableDistSymbols, sm, candidate.dist);
+        }
+        build_header_for(candidate, true, headers[c]);
+        data[c] = data_bits(counts, headers[c].litlen_lengths, headers[c].dist_lengths);
+        order[c] = c;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return headers[a].header_bits + data[a] < headers[b].header_bits + data[b];
+    });
 
-        uint64_t bits = 5 + 5 + 4 + 3 * uint64_t{hclen};
-        for (const auto& item : items) bits += cl_len[item.symbol] + codelen_extra_bits(item.symbol);
-
-        if (bits < h.header_bits) {
-            h.header_bits = bits;
-            h.hclen = hclen;
-            h.codelen_lengths = cl_len;
-            h.items = items;
+    size_t best = order[0];
+    uint64_t best_total = UINT64_MAX;
+    size_t searched = 0;
+    for (size_t k = 0; k < kNumCandidates && searched < kFullSearches; ++k) {
+        DynamicHeader& h = headers[order[k]];
+        // Skip candidates whose code equals one already searched.
+        bool duplicate = false;
+        for (size_t m = 0; m < k && !duplicate; ++m) {
+            const DynamicHeader& o = headers[order[m]];
+            duplicate = o.litlen_lengths == h.litlen_lengths && o.dist_lengths == h.dist_lengths;
+        }
+        if (duplicate) continue;
+        ++searched;
+        std::vector<uint8_t> seq(h.litlen_lengths.begin(), h.litlen_lengths.begin() + h.hlit);
+        seq.insert(seq.end(), h.dist_lengths.begin(), h.dist_lengths.begin() + h.hdist);
+        encode_code_lengths(seq, false, h);
+        if (h.header_bits + data[order[k]] < best_total) {
+            best_total = h.header_bits + data[order[k]];
+            best = order[k];
         }
     }
-    return h;
+    return std::move(headers[best]);
 }
 
 uint64_t data_bits(const SymbolCounts& counts, std::span<const uint8_t> litlen_lengths,

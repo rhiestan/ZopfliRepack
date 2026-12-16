@@ -17,9 +17,11 @@ TEST_CASE("raw deflate round-trips the corpus") {
 }
 
 TEST_CASE("zlib round-trips the corpus and has a valid header") {
+    zr::DeflateOptions options;
+    options.iterations = 2;  // the wrapper is under test; raw deflate is covered above
     for (const auto& [name, data] : zr::test::corpus()) {
         CAPTURE(name);
-        const auto compressed = zr::zlib_compress(data);
+        const auto compressed = zr::zlib_compress(data, options);
         REQUIRE(compressed.size() >= 6);
         CHECK(compressed[0] == 0x78);
         CHECK((compressed[0] * 256 + compressed[1]) % 31 == 0);
@@ -34,9 +36,8 @@ TEST_CASE("compression ratios are sane") {
     SUBCASE("incompressible data barely expands") {
         const auto data = zr::test::random_bytes(200000, 21);
         const auto compressed = zr::deflate_compress(data);
-        // TODO(step 2): with cost-based block splitting adjacent stored blocks merge,
-        // and the bound becomes 5 bytes per 65535 input bytes.
-        CHECK(compressed.size() <= data.size() + data.size() / 1000 + 16);
+        // At worst stored blocks: 5 bytes of overhead per 65535 input bytes.
+        CHECK(compressed.size() <= data.size() + 5 * (data.size() / 65535 + 1));
     }
     SUBCASE("runs compress extremely well") {
         const std::vector<uint8_t> zeros(1 << 20, 0);

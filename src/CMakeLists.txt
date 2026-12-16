@@ -7,7 +7,12 @@ add_library(zrcore STATIC
     core/deflate.cpp
     core/huffman.cpp
     core/inflate.cpp
-    core/lz77_parse.cpp  # Highway: compiled once per SIMD target, dispatched at run time
+    core/block_split.cpp
+    core/cost_model.cpp
+    # Highway: compiled once per SIMD target, dispatched at run time
+    core/lz77_parse.cpp
+    core/matches.cpp
+    core/optimal_parse.cpp
 )
 add_library(zr::core ALIAS zrcore)
 target_include_directories(zrcore PUBLIC

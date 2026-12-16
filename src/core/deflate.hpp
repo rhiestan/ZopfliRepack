@@ -2,6 +2,7 @@
 // Public interface of the ZopfliRepack compression engine.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -13,6 +14,12 @@ struct DeflateOptions {
     unsigned iterations = 15;
     // Worker threads; 0 means one per hardware thread.
     unsigned threads = 0;
+
+    // Tuning. The input is compressed in independent chunks of this size (each
+    // still referencing the 32 KiB before it); smaller chunks use less memory.
+    size_t chunk_size = size_t{1} << 20;
+    // Match finder search depth.
+    unsigned match_depth = 512;
 };
 
 // Compresses `input` into a raw DEFLATE stream (RFC 1951).

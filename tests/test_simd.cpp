@@ -48,14 +48,23 @@ TEST_CASE("match_length agrees with the scalar reference on every target") {
 }
 
 TEST_CASE("compressed output is identical on every target") {
-    const auto corpus = zr::test::corpus();
+    // Entries cut to 48 KiB and few iterations keep this affordable in Debug
+    // builds; every SIMD path and the perturbation still run.
+    auto corpus = zr::test::corpus();
+    for (auto& entry : corpus) {
+        if (entry.second.size() > 48 * 1024) entry.second.resize(48 * 1024);
+    }
+    zr::DeflateOptions options;
+    options.iterations = 4;
     std::vector<std::vector<uint8_t>> reference;
-    for (const auto& entry : corpus) reference.push_back(zr::deflate_compress(entry.second));
+    for (const auto& entry : corpus) {
+        reference.push_back(zr::deflate_compress(entry.second, options));
+    }
 
     for_each_target([&](int64_t) {
         for (size_t i = 0; i < corpus.size(); ++i) {
             CAPTURE(corpus[i].first);
-            CHECK(zr::deflate_compress(corpus[i].second) == reference[i]);
+            CHECK(zr::deflate_compress(corpus[i].second, options) == reference[i]);
         }
     });
 }

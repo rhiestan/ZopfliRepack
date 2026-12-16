@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <utility>
 #include <vector>
 
 namespace zr {
@@ -14,6 +15,46 @@ struct Leaf {
     uint64_t weight;
     uint16_t symbol;
 };
+
+constexpr size_t kMaxSymbols = 512;
+
+// Unlimited Huffman code lengths for leaves sorted by weight, with the
+// two-queue method: leaves and internal nodes are both consumed in order of
+// weight, leaves first on ties. Returns the maximum code length.
+unsigned huffman_lengths(std::span<const Leaf> leaves, std::span<uint8_t> lengths) {
+    const size_t n = leaves.size();
+    std::array<uint64_t, kMaxSymbols> node_weight;
+    std::array<uint16_t, 2 * kMaxSymbols> parent;  // leaves 0..n-1, then nodes n..
+    size_t li = 0, ni = 0, num_nodes = 0;
+    auto pop = [&]() -> std::pair<uint64_t, size_t> {
+        if (li < n && (ni == num_nodes || leaves[li].weight <= node_weight[ni])) {
+            const size_t id = li;
+            return {leaves[li++].weight, id};
+        }
+        const size_t id = n + ni;
+        return {node_weight[ni++], id};
+    };
+    for (size_t k = 0; k + 1 < n; ++k) {
+        const auto [wa, a] = pop();
+        const auto [wb, b] = pop();
+        node_weight[num_nodes] = wa + wb;
+        parent[a] = parent[b] = static_cast<uint16_t>(n + num_nodes);
+        ++num_nodes;
+    }
+    // Depths: the root is the last node; parents always come after children.
+    std::array<uint8_t, kMaxSymbols> node_depth;
+    node_depth[num_nodes - 1] = 0;
+    for (size_t k = num_nodes - 1; k-- > 0;) {
+        node_depth[k] = static_cast<uint8_t>(node_depth[parent[n + k] - n] + 1);
+    }
+    unsigned max_len = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned len = node_depth[parent[i] - n] + 1u;
+        lengths[leaves[i].symbol] = static_cast<uint8_t>(len);
+        max_len = std::max(max_len, len);
+    }
+    return max_len;
+}
 
 }  // namespace
 
@@ -36,12 +77,13 @@ void build_code_lengths(std::span<const uint64_t> freqs, unsigned max_bits,
     assert(max_bits >= 1 && max_bits <= 16);
     std::fill(lengths.begin(), lengths.end(), uint8_t{0});
 
-    std::vector<Leaf> leaves;
-    leaves.reserve(freqs.size());
+    assert(freqs.size() <= kMaxSymbols);
+    std::array<Leaf, kMaxSymbols> leaf_store;
+    size_t n = 0;
     for (size_t i = 0; i < freqs.size(); ++i) {
-        if (freqs[i] != 0) leaves.push_back({freqs[i], static_cast<uint16_t>(i)});
+        if (freqs[i] != 0) leaf_store[n++] = {freqs[i], static_cast<uint16_t>(i)};
     }
-    const size_t n = leaves.size();
+    const std::span<Leaf> leaves(leaf_store.data(), n);
     if (n == 0) return;
     if (n == 1) {
         lengths[leaves[0].symbol] = 1;
@@ -50,8 +92,15 @@ void build_code_lengths(std::span<const uint64_t> freqs, unsigned max_bits,
     }
     assert(n <= (size_t{1} << max_bits));
 
-    std::stable_sort(leaves.begin(), leaves.end(),
-                     [](const Leaf& a, const Leaf& b) { return a.weight < b.weight; });
+    // Ties are broken by symbol, which keeps the result deterministic.
+    std::sort(leaves.begin(), leaves.end(), [](const Leaf& a, const Leaf& b) {
+        return a.weight != b.weight ? a.weight < b.weight : a.symbol < b.symbol;
+    });
+
+    // An unlimited Huffman code is optimal whenever it fits the limit, which is
+    // the common case; package-merge is only needed when it does not.
+    if (huffman_lengths(leaves, lengths) <= max_bits) return;
+    std::fill(lengths.begin(), lengths.end(), uint8_t{0});
 
     const size_t limit = 2 * n - 2;  // never more items are selected at any level
     std::vector<std::vector<uint8_t>> is_leaf(max_bits);

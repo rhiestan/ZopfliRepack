@@ -3,6 +3,7 @@ add_executable(zr_tests
     test_bit_writer.cpp
     test_cli.cpp
     test_deflate.cpp
+    test_engine.cpp
     test_huffman.cpp
     test_simd.cpp
     test_tables.cpp
