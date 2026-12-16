@@ -13,6 +13,7 @@
 
 #include "core/checksum.hpp"
 #include "core/inflate.hpp"
+#include "core/thread_pool.hpp"
 
 namespace zr::zip {
 
@@ -60,13 +61,16 @@ public:
             return result;
         }
 
+        // One pool for everything: a worker loop per thread takes members, and
+        // threads left idle (few or finished members) help compress the large
+        // ones. The calling thread writes.
         unsigned threads = options_.threads;
         if (threads == 0) threads = std::max(1u, std::thread::hardware_concurrency());
-        threads = static_cast<unsigned>(
-            std::min<size_t>(threads, std::max<size_t>(1, archive_.entries.size())));
-        std::vector<std::thread> workers;
-        workers.reserve(threads);
-        for (unsigned t = 0; t < threads; ++t) workers.emplace_back([this] { work(); });
+        ThreadPool pool(threads);
+        pool_ = threads > 1 ? &pool : nullptr;
+        const size_t loops = std::min<size_t>(threads, std::max<size_t>(1, archive_.entries.size()));
+        ThreadPool::Group workers;
+        for (size_t t = 0; t < loops; ++t) pool.submit(workers, [this] { work(); });
 
         write_all();
 
@@ -75,7 +79,8 @@ public:
             stop_ = true;
         }
         cv_work_.notify_all();
-        for (std::thread& w : workers) w.join();
+        pool.wait(workers);
+        pool_ = nullptr;
 
         result.error = error_;
         result.output_size = out_.position();
@@ -211,6 +216,7 @@ private:
         if (!data.empty()) {
             DeflateOptions deflate = options_.deflate;
             deflate.threads = 1;
+            deflate.pool = pool_;
             std::vector<uint8_t> compressed = deflate_compress(data, deflate);
             if (compressed.size() < plan.payload.size()) {
                 if (options_.verify && !verify_deflate(compressed, data)) {
@@ -285,6 +291,7 @@ private:
     ByteSink& out_;
     const RecompressOptions& options_;
 
+    ThreadPool* pool_ = nullptr;
     std::mutex input_mutex_;
     std::mutex mutex_;  // guards everything below
     std::condition_variable cv_work_;

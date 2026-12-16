@@ -41,6 +41,9 @@ uint64_t data_bits(const SymbolCounts& counts, std::span<const uint8_t> litlen_l
 
 uint64_t fixed_block_bits(const SymbolCounts& counts);    // including the 3-bit header
 uint64_t dynamic_block_bits(const SymbolCounts& counts);  // including the 3-bit header
+// Close upper bound of dynamic_block_bits, much faster (plain code, quick
+// header encoding). For searches; decide on exact sizes.
+uint64_t dynamic_block_bits_estimate(const SymbolCounts& counts);
 // Bits of `size` bytes as stored blocks starting at bit position `bit_pos`.
 uint64_t stored_block_bits(uint64_t bit_pos, size_t size);
 

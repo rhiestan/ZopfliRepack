@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // zrpng: recompresses PNG images.
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -9,12 +8,14 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <thread>
 #include <vector>
 
 #include "cli/utf8.hpp"
+#include "core/thread_pool.hpp"
 #include "output_file.hpp"
 #include "png/optimize.hpp"
 #include "tool_main.hpp"
@@ -56,7 +57,7 @@ struct FileReport {
     uint64_t final_size = 0;
 };
 
-FileReport process_file(const fs::path& input, const Options& options, unsigned threads) {
+FileReport process_file(const fs::path& input, const Options& options, zr::ThreadPool* pool) {
     FileReport rep;
     const auto start = std::chrono::steady_clock::now();
     auto fail = [&](const fs::path& p, const std::string& msg) {
@@ -70,7 +71,8 @@ FileReport process_file(const fs::path& input, const Options& options, unsigned 
 
     zr::png::OptimizeOptions popts;
     popts.deflate.iterations = options.iterations;
-    popts.threads = threads;
+    popts.threads = 1;
+    popts.pool = pool;
     popts.verify = options.verify;
     zr::png::OptimizeResult result = zr::png::optimize_png(original, popts);
     if (!result.error.empty()) return fail(input, result.error);
@@ -121,14 +123,14 @@ int process(const Options& options) {
     }
     unsigned threads = options.threads;
     if (threads == 0) threads = std::max(1u, std::thread::hardware_concurrency());
-    // Files in parallel; the threads are shared among the files in flight.
-    const size_t n = options.inputs.size();
-    const unsigned workers = static_cast<unsigned>(std::min<size_t>(threads, n));
-    const unsigned per_file = std::max(1u, threads / std::max(1u, workers));
+    // One pool for files, candidates and compression; the calling thread
+    // works too.
+    std::optional<zr::ThreadPool> pool_storage;
+    zr::ThreadPool* pool = threads > 1 ? &pool_storage.emplace(threads - 1) : nullptr;
 
+    const size_t n = options.inputs.size();
     std::vector<FileReport> reports(n);
     std::vector<bool> done(n, false);
-    std::atomic<size_t> next{0};
     std::mutex mutex;
     size_t printed = 0;
     auto print_ready = [&] {  // with mutex held
@@ -139,19 +141,13 @@ int process(const Options& options) {
             ++printed;
         }
     };
-    auto worker = [&] {
-        for (size_t i; (i = next.fetch_add(1)) < n;) {
-            FileReport r = process_file(options.inputs[i], options, per_file);
-            std::lock_guard lock(mutex);
-            reports[i] = std::move(r);
-            done[i] = true;
-            print_ready();
-        }
-    };
-    std::vector<std::thread> pool;
-    for (unsigned t = 1; t < workers; ++t) pool.emplace_back(worker);
-    worker();
-    for (std::thread& t : pool) t.join();
+    zr::parallel_for(pool, n, [&](size_t i) {
+        FileReport r = process_file(options.inputs[i], options, pool);
+        std::lock_guard lock(mutex);
+        reports[i] = std::move(r);
+        done[i] = true;
+        print_ready();
+    });
 
     bool ok = true;
     uint64_t total_in = 0, total_out = 0;

@@ -10,6 +10,10 @@
 
 #include "png/image.hpp"
 
+namespace zr {
+class ThreadPool;
+}
+
 namespace zr::png {
 
 enum class FilterStrategy : uint8_t {
@@ -39,8 +43,10 @@ std::string_view strategy_name(FilterStrategy s);
 // is the data to compress (each row prefixed with its filter type). Original
 // takes the filter type of every row from `row_types` (MinSum is used if it
 // does not have one valid type per row).
+// Incremental runs in parallel on `pool` if given.
 std::vector<uint8_t> filter_image(const Image& image, FilterStrategy strategy,
-                                  std::span<const uint8_t> row_types = {});
+                                  std::span<const uint8_t> row_types = {},
+                                  ThreadPool* pool = nullptr);
 
 // Reverses filtering of `rows` rows of `row_bytes` bytes each (input rows are
 // prefixed with their filter type). False on an invalid filter type.

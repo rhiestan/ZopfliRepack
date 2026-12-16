@@ -49,6 +49,23 @@ public:
     void add(Match m) { matches_.push_back(m); }
     void finish_position() { offsets_.push_back(static_cast<uint32_t>(matches_.size())); }
 
+    // Joins tables of consecutive ranges into this one.
+    void assign_concatenation(std::span<MatchTable> parts) {
+        size_t positions = 0, matches = 0;
+        for (const MatchTable& t : parts) {
+            positions += t.offsets_.size() - 1;
+            matches += t.matches_.size();
+        }
+        reset(parts.empty() ? 0 : parts[0].begin_, positions);
+        matches_.reserve(matches);
+        for (MatchTable& t : parts) {
+            const auto base = static_cast<uint32_t>(matches_.size());
+            for (size_t i = 1; i < t.offsets_.size(); ++i) offsets_.push_back(base + t.offsets_[i]);
+            matches_.insert(matches_.end(), t.matches_.begin(), t.matches_.end());
+            t = MatchTable();
+        }
+    }
+
 private:
     size_t begin_ = 0;
     std::vector<uint32_t> offsets_{0};
@@ -61,9 +78,12 @@ struct MatchFinderParams {
     unsigned max_depth = 512;
 };
 
+class ThreadPool;
+
 // Finds the matches for all positions in [begin, end) of `input`. Data before
-// `begin` (up to the 32 KiB window) is used as history.
+// `begin` (up to the 32 KiB window) is used as history. Long ranges are
+// searched in segments, in parallel on `pool` if given.
 void find_matches(std::span<const uint8_t> input, size_t begin, size_t end,
-                  const MatchFinderParams& params, MatchTable& out);
+                  const MatchFinderParams& params, MatchTable& out, ThreadPool* pool = nullptr);
 
 }  // namespace zr

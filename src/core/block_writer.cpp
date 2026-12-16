@@ -402,6 +402,12 @@ uint64_t dynamic_block_bits(const SymbolCounts& counts) {
     return 3 + h.header_bits + data_bits(counts, h.litlen_lengths, h.dist_lengths);
 }
 
+uint64_t dynamic_block_bits_estimate(const SymbolCounts& counts) {
+    DynamicHeader h;
+    build_header_for(counts, true, h);
+    return 3 + h.header_bits + data_bits(counts, h.litlen_lengths, h.dist_lengths);
+}
+
 uint64_t stored_block_bits(uint64_t bit_pos, size_t size) {
     const uint64_t blocks = size == 0 ? 1 : (size + kMaxStoredBlockSize - 1) / kMaxStoredBlockSize;
     // The first block header may start anywhere; later ones start byte aligned

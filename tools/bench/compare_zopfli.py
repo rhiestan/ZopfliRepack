@@ -21,8 +21,8 @@ def run_zopfli(zopfli, path, iterations):
     return {"bytes": len(proc.stdout), "seconds": time.perf_counter() - t0}
 
 
-def run_zrbench(zrbench, path, iterations):
-    proc = subprocess.run([zrbench, "-i", str(iterations), str(path)],
+def run_zrbench(zrbench, path, iterations, threads):
+    proc = subprocess.run([zrbench, "-i", str(iterations), "-j", str(threads), str(path)],
                           stdout=subprocess.PIPE, text=True, check=True)
     fields = proc.stdout.strip().splitlines()[-1].split("\t")
     return {"bytes": int(fields[2]), "seconds": float(fields[3])}
@@ -70,28 +70,42 @@ def main():
                 cache[key(p)] = res
         cache_path.write_text(json.dumps(cache, indent=1), encoding="utf-8")
 
-    print("| file | input | zopfli bytes | zr bytes | zr/zopfli size | zopfli s | zr s | speedup |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|")
-    tot = dict(inp=0, zf=0, zr=0, zfs=0.0, zrs=0.0)
+    print("| file | input | zopfli bytes | zr bytes | zr/zopfli size | zopfli s "
+          "| zr s, 1 thread | zr s, all threads | speedup, 1 thread | speedup, all |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    tot = dict(inp=0, zf=0, zr=0, zfs=0.0, zr1=0.0, zrn=0.0)
+    mismatch = []
     for p in files:
         zf = cache[key(p)]
-        zr = run_zrbench(args.zrbench, p, args.iterations)  # sequential for clean timing
+        # Sequential runs for clean timing.
+        one = run_zrbench(args.zrbench, p, args.iterations, 1)
+        alln = run_zrbench(args.zrbench, p, args.iterations, 0)
+        name = p.relative_to(corpus).as_posix()
+        if one["bytes"] != alln["bytes"]:
+            mismatch.append(name)
         size = p.stat().st_size
         tot["inp"] += size
         tot["zf"] += zf["bytes"]
-        tot["zr"] += zr["bytes"]
+        tot["zr"] += one["bytes"]
         tot["zfs"] += zf["seconds"]
-        tot["zrs"] += zr["seconds"]
-        print(row(p.relative_to(corpus).as_posix(), size, zf, zr))
-    print(row("**TOTAL**", tot["inp"], {"bytes": tot["zf"], "seconds": tot["zfs"]},
-              {"bytes": tot["zr"], "seconds": tot["zrs"]}))
+        tot["zr1"] += one["seconds"]
+        tot["zrn"] += alln["seconds"]
+        print(row(name, size, zf["bytes"], one["bytes"], zf["seconds"], one["seconds"],
+                  alln["seconds"]))
+    print(row("**TOTAL**", tot["inp"], tot["zf"], tot["zr"], tot["zfs"], tot["zr1"], tot["zrn"]))
+    if mismatch:
+        print(f"output differs between 1 and all threads: {', '.join(mismatch)}", file=sys.stderr)
+        sys.exit(1)
 
 
-def row(name, size, zf, zr):
-    ratio = 100.0 * zr["bytes"] / zf["bytes"] if zf["bytes"] else float("nan")
-    speed = zf["seconds"] / zr["seconds"] if zr["seconds"] > 0 else float("inf")
-    return (f"| {name} | {size} | {zf['bytes']} | {zr['bytes']} | {ratio:.2f}% | "
-            f"{fmt_time(zf['seconds'])} | {fmt_time(zr['seconds'])} | {speed:.2f}x |")
+def row(name, size, zf_bytes, zr_bytes, zf_s, zr1_s, zrn_s):
+    ratio = 100.0 * zr_bytes / zf_bytes if zf_bytes else float("nan")
+
+    def speed(t):
+        return f"{zf_s / t:.2f}x" if t > 0 else "-"
+
+    return (f"| {name} | {size} | {zf_bytes} | {zr_bytes} | {ratio:.2f}% | {fmt_time(zf_s)} | "
+            f"{fmt_time(zr1_s)} | {fmt_time(zrn_s)} | {speed(zr1_s)} | {speed(zrn_s)} |")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,8 @@
 
 #include "core/block_split.hpp"
 #include "core/cost_model.hpp"
+#include "core/deflate.hpp"
+#include "core/inflate.hpp"
 #include "core/lz77.hpp"
 #include "core/lz77_parse.hpp"
 #include "core/matches.hpp"
@@ -251,4 +253,33 @@ TEST_CASE("block splitting") {
 
     CHECK(zr::segment_blocks({}).empty());
     CHECK(zr::split_blocks({}).empty());
+}
+
+TEST_CASE("output does not depend on the number of threads") {
+    // Several chunks and match-finder segments, so every parallel path runs:
+    // text-like data with repeats, then noise, then a long run.
+    Bytes input;
+    zr::Rng rng(77);
+    while (input.size() < 700 * 1024) {
+        if (input.size() > 2048 && rng.below(3) == 0) {
+            const size_t from = input.size() - 1 - rng.below(2000);
+            const size_t len = 3 + rng.below(60);
+            for (size_t i = 0; i < len; ++i) input.push_back(input[from + i]);
+        } else {
+            input.push_back(static_cast<uint8_t>('a' + rng.below(20)));
+        }
+    }
+    const Bytes noise = zr::test::random_bytes(40 * 1024, 9);
+    input.insert(input.end(), noise.begin(), noise.end());
+    input.insert(input.end(), 20000, uint8_t{7});
+
+    zr::DeflateOptions options;
+    options.iterations = 2;
+    options.chunk_size = 300 * 1024;
+    options.threads = 1;
+    const Bytes one = zr::deflate_compress(input, options);
+    options.threads = 8;
+    const Bytes many = zr::deflate_compress(input, options);
+    CHECK(one == many);
+    CHECK(zr::verify_deflate(many, input));
 }

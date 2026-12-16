@@ -3,11 +3,12 @@
 
 #include <algorithm>
 #include <array>
-#include <memory>
 #include <cstdlib>
 
 #include "core/cost_model.hpp"
 #include "core/fast_deflate.hpp"
+#include "png/filter_kernels.hpp"
+#include "core/thread_pool.hpp"
 
 namespace zr::png {
 
@@ -20,44 +21,6 @@ inline uint8_t paeth(uint8_t a, uint8_t b, uint8_t c) {
     const int pc = std::abs(p - int{c});
     if (pa <= pb && pa <= pc) return a;
     return pb <= pc ? b : c;
-}
-
-// Filters one row with filter `type`. `prev` is the previous unfiltered row
-// (all zeros for the first row).
-void filter_row(unsigned type, const uint8_t* cur, const uint8_t* prev, size_t n, unsigned bpp,
-                uint8_t* out) {
-    switch (type) {
-        case 0:
-            for (size_t i = 0; i < n; ++i) out[i] = cur[i];
-            break;
-        case 1:
-            for (size_t i = 0; i < n; ++i) {
-                out[i] = static_cast<uint8_t>(cur[i] - (i >= bpp ? cur[i - bpp] : 0));
-            }
-            break;
-        case 2:
-            for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint8_t>(cur[i] - prev[i]);
-            break;
-        case 3:
-            for (size_t i = 0; i < n; ++i) {
-                const unsigned left = i >= bpp ? cur[i - bpp] : 0;
-                out[i] = static_cast<uint8_t>(cur[i] - ((left + prev[i]) >> 1));
-            }
-            break;
-        default:
-            for (size_t i = 0; i < n; ++i) {
-                const uint8_t a = i >= bpp ? cur[i - bpp] : 0;
-                const uint8_t c = i >= bpp ? prev[i - bpp] : 0;
-                out[i] = static_cast<uint8_t>(cur[i] - paeth(a, prev[i], c));
-            }
-            break;
-    }
-}
-
-uint64_t abs_sum(const uint8_t* p, size_t n) {
-    uint64_t s = 0;
-    for (size_t i = 0; i < n; ++i) s += p[i] < 128 ? p[i] : 256u - p[i];
-    return s;
 }
 
 // Larger is better: sum of c*log2(c) over the byte histogram (the row's
@@ -87,8 +50,103 @@ std::string_view strategy_name(FilterStrategy s) {
     return "?";
 }
 
+namespace {
+
+// The filter type a per-row heuristic picks for row `cur` (MinSum or Entropy).
+unsigned choose_by_heuristic(FilterStrategy strategy, const uint8_t* cur, const uint8_t* prev,
+                             size_t n, unsigned bpp, uint8_t* trial) {
+    unsigned type = 0;
+    if (strategy == FilterStrategy::MinSum) {
+        uint64_t best = UINT64_MAX;
+        for (unsigned t = 0; t < 5; ++t) {
+            filter_row(t, cur, prev, n, bpp, trial);
+            if (const uint64_t s = abs_sum(trial, n); s < best) {
+                best = s;
+                type = t;
+            }
+        }
+    } else {
+        int64_t best = INT64_MIN;
+        for (unsigned t = 0; t < 5; ++t) {
+            filter_row(t, cur, prev, n, bpp, trial);
+            if (const int64_t s = order_score(trial, n); s > best) {
+                best = s;
+                type = t;
+            }
+        }
+    }
+    return type;
+}
+
+// Incremental: each row takes the filter with which the last kWindow bytes of
+// filtered data plus the row compress best (fast compressor). The image is cut
+// into bands of about kBandBytes, filtered in parallel: a band starts from a
+// window of the rows above filtered by MinSum. The result does not depend on
+// the number of threads.
+void filter_incremental(const Image& image, uint8_t* out, ThreadPool* pool) {
+    constexpr size_t kWindow = 16 * 1024;
+    constexpr size_t kBandBytes = 256 * 1024;
+    const size_t n = image.row_bytes();
+    const size_t stride = n + 1;
+    const unsigned bpp = image.filter_bpp();
+    const uint32_t band_rows = static_cast<uint32_t>(std::max<size_t>(1, kBandBytes / stride));
+    const uint32_t bands = (image.height + band_rows - 1) / band_rows;
+    const std::vector<uint8_t> zeros(n, 0);
+    auto row = [&](uint32_t y) { return image.row(y); };
+    auto above = [&](uint32_t y) { return y > 0 ? image.row(y - 1) : zeros.data(); };
+
+    parallel_for(pool, bands, [&](size_t band) {
+        const uint32_t y0 = static_cast<uint32_t>(band) * band_rows;
+        const uint32_t y1 = std::min(image.height, y0 + band_rows);
+        std::vector<uint8_t> trial(n);
+
+        // Window seed: MinSum-filtered rows just above the band.
+        std::vector<uint8_t> seed;
+        uint32_t ys = y0;
+        while (ys > 0 && (y0 - ys) * stride < kWindow) --ys;
+        for (uint32_t y = ys; y < y0; ++y) {
+            const unsigned t =
+                choose_by_heuristic(FilterStrategy::MinSum, row(y), above(y), n, bpp, trial.data());
+            seed.push_back(static_cast<uint8_t>(t));
+            seed.resize(seed.size() + n);
+            filter_row(t, row(y), above(y), n, bpp, seed.data() + seed.size() - n);
+        }
+
+        FastDeflate fast(4);
+        std::vector<uint8_t> window;
+        const uint8_t* band_out = out + size_t{y0} * stride;
+        for (uint32_t y = y0; y < y1; ++y) {
+            const size_t own = size_t{y - y0} * stride;
+            window.clear();
+            if (own < kWindow && !seed.empty()) {
+                const size_t take = std::min(seed.size(), kWindow - own);
+                window.insert(window.end(), seed.end() - static_cast<ptrdiff_t>(take), seed.end());
+            }
+            const size_t from = own > kWindow ? own - kWindow : 0;
+            window.insert(window.end(), band_out + from, band_out + own);
+            const size_t keep = window.size();
+            window.resize(keep + stride);
+            size_t best = SIZE_MAX;
+            unsigned type = 0;
+            for (unsigned t = 0; t < 5; ++t) {
+                window[keep] = static_cast<uint8_t>(t);
+                filter_row(t, row(y), above(y), n, bpp, window.data() + keep + 1);
+                if (const size_t s = fast.size(window); s < best) {
+                    best = s;
+                    type = t;
+                }
+            }
+            uint8_t* dst = out + size_t{y} * stride;
+            dst[0] = static_cast<uint8_t>(type);
+            filter_row(type, row(y), above(y), n, bpp, dst + 1);
+        }
+    });
+}
+
+}  // namespace
+
 std::vector<uint8_t> filter_image(const Image& image, FilterStrategy strategy,
-                                  std::span<const uint8_t> row_types) {
+                                  std::span<const uint8_t> row_types, ThreadPool* pool) {
     if (strategy == FilterStrategy::Original &&
         (row_types.size() != image.height ||
          std::any_of(row_types.begin(), row_types.end(), [](uint8_t t) { return t > 4; }))) {
@@ -97,13 +155,12 @@ std::vector<uint8_t> filter_image(const Image& image, FilterStrategy strategy,
     const size_t n = image.row_bytes();
     const unsigned bpp = image.filter_bpp();
     std::vector<uint8_t> out((n + 1) * image.height);
+    if (strategy == FilterStrategy::Incremental) {
+        filter_incremental(image, out.data(), pool);
+        return out;
+    }
     const std::vector<uint8_t> zeros(n, 0);
     std::vector<uint8_t> trial(n);
-    // Incremental: the window of already filtered data before the trial row.
-    constexpr size_t kWindow = 16 * 1024;
-    std::unique_ptr<FastDeflate> fast;
-    std::vector<uint8_t> window;
-    if (strategy == FilterStrategy::Incremental) fast = std::make_unique<FastDeflate>(4);
     for (uint32_t y = 0; y < image.height; ++y) {
         const uint8_t* cur = image.row(y);
         const uint8_t* prev = y > 0 ? image.row(y - 1) : zeros.data();
@@ -116,48 +173,11 @@ std::vector<uint8_t> filter_image(const Image& image, FilterStrategy strategy,
             case FilterStrategy::Average: type = 3; break;
             case FilterStrategy::Paeth: type = 4; break;
             case FilterStrategy::Original: type = row_types[y]; break;
-            case FilterStrategy::Incremental: {
-                const size_t start = y * (n + 1) > kWindow ? y * (n + 1) - kWindow : 0;
-                const size_t keep = y * (n + 1) - start;
-                window.assign(out.begin() + static_cast<ptrdiff_t>(start),
-                              out.begin() + static_cast<ptrdiff_t>(start + keep));
-                window.resize(keep + n + 1);
-                size_t best = SIZE_MAX;
-                for (unsigned t = 0; t < 5; ++t) {
-                    window[keep] = static_cast<uint8_t>(t);
-                    filter_row(t, cur, prev, n, bpp, window.data() + keep + 1);
-                    const size_t s = fast->size(window);
-                    if (s < best) {
-                        best = s;
-                        type = t;
-                    }
-                }
+            case FilterStrategy::MinSum:
+            case FilterStrategy::Entropy:
+                type = choose_by_heuristic(strategy, cur, prev, n, bpp, trial.data());
                 break;
-            }
-            case FilterStrategy::MinSum: {
-                uint64_t best = UINT64_MAX;
-                for (unsigned t = 0; t < 5; ++t) {
-                    filter_row(t, cur, prev, n, bpp, trial.data());
-                    const uint64_t s = abs_sum(trial.data(), n);
-                    if (s < best) {
-                        best = s;
-                        type = t;
-                    }
-                }
-                break;
-            }
-            case FilterStrategy::Entropy: {
-                int64_t best = INT64_MIN;
-                for (unsigned t = 0; t < 5; ++t) {
-                    filter_row(t, cur, prev, n, bpp, trial.data());
-                    const int64_t s = order_score(trial.data(), n);
-                    if (s > best) {
-                        best = s;
-                        type = t;
-                    }
-                }
-                break;
-            }
+            case FilterStrategy::Incremental: break;  // handled above
         }
         dst[0] = static_cast<uint8_t>(type);
         filter_row(type, cur, prev, n, bpp, dst + 1);

@@ -14,7 +14,8 @@ namespace zr::png {
 
 struct OptimizeOptions {
     DeflateOptions deflate;
-    unsigned threads = 0;  // 0: one per hardware thread
+    unsigned threads = 0;  // 0: one per hardware thread; ignored with `pool`
+    ThreadPool* pool = nullptr;  // pool shared with the caller (optional)
     bool verify = true;    // decode the result and compare every pixel
     // Candidates (format x filter strategy) are ranked with a fast compressor;
     // the best ones, up to this many and within `finalist_margin` of the

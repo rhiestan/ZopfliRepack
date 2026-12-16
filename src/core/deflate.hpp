@@ -9,11 +9,16 @@
 
 namespace zr {
 
+class ThreadPool;
+
 struct DeflateOptions {
     // Optimisation passes per block; more passes give smaller output, slower.
     unsigned iterations = 15;
-    // Worker threads; 0 means one per hardware thread.
+    // Worker threads; 0 means one per hardware thread. Ignored with `pool`.
     unsigned threads = 0;
+    // Pool to run on, shared with the caller's other work (optional). The
+    // output is the same for any number of threads.
+    ThreadPool* pool = nullptr;
 
     // Tuning. The input is compressed in independent chunks of this size (each
     // still referencing the 32 KiB before it); smaller chunks use less memory.

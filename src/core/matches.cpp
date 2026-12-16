@@ -21,6 +21,7 @@
 #include <cassert>
 
 #include "core/deflate_tables.hpp"
+#include "core/thread_pool.hpp"
 
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "core/matches.cpp"
@@ -130,7 +131,8 @@ void KeepUseful(std::vector<Match>& found, std::vector<Match>& scratch) {
     found.assign(scratch.rbegin(), scratch.rend());
 }
 
-void FindMatches(const uint8_t* input, size_t input_size, size_t begin, size_t end,
+// Matches for positions [begin, end), with lengths clipped at `limit`.
+void FindMatches(const uint8_t* input, size_t input_size, size_t begin, size_t end, size_t limit,
                  const MatchFinderParams& params, MatchTable& out) {
     using deflate::kMaxMatch;
     using deflate::kMinMatch;
@@ -151,6 +153,7 @@ void FindMatches(const uint8_t* input, size_t input_size, size_t begin, size_t e
 
     out.reset(begin, end - begin);
     const size_t rel_end = end - history;
+    const size_t rel_limit = limit - history;
     for (size_t p = begin - history; p < rel_end; ++p) {
         found.clear();
         const size_t remaining = size - p;
@@ -169,14 +172,14 @@ void FindMatches(const uint8_t* input, size_t input_size, size_t begin, size_t e
                     }
                 }
             }
-            // Matches may not run past the end of the range.
-            const size_t limit = rel_end - p;
+            // Matches may not run past the limit.
+            const size_t room = rel_limit - p;
             for (Match& m : found) {
-                if (m.length > limit) {
-                    m.length = static_cast<uint16_t>(limit);
+                if (m.length > room) {
+                    m.length = static_cast<uint16_t>(room);
                 }
             }
-            if (limit < kMinMatch) found.clear();
+            if (room < kMinMatch) found.clear();
             if (!sorted) {
                 std::stable_sort(found.begin(), found.end(),
                                  [](Match a, Match b) { return a.length < b.length; });
@@ -198,9 +201,23 @@ namespace zr {
 HWY_EXPORT(FindMatches);
 
 void find_matches(std::span<const uint8_t> input, size_t begin, size_t end,
-                  const MatchFinderParams& params, MatchTable& out) {
+                  const MatchFinderParams& params, MatchTable& out, ThreadPool* pool) {
     assert(begin <= end && end <= input.size());
-    HWY_DYNAMIC_DISPATCH(FindMatches)(input.data(), input.size(), begin, end, params, out);
+    // Independent segments, each with its own history: the same result for
+    // any number of threads.
+    constexpr size_t kSegment = size_t{256} << 10;
+    const size_t segments = std::max<size_t>(1, (end - begin + kSegment - 1) / kSegment);
+    if (segments == 1) {
+        HWY_DYNAMIC_DISPATCH(FindMatches)(input.data(), input.size(), begin, end, end, params, out);
+        return;
+    }
+    std::vector<MatchTable> parts(segments);
+    parallel_for(pool, segments, [&](size_t i) {
+        const size_t b = begin + i * kSegment;
+        const size_t e = std::min(end, b + kSegment);
+        HWY_DYNAMIC_DISPATCH(FindMatches)(input.data(), input.size(), b, e, end, params, parts[i]);
+    });
+    out.assign_concatenation(parts);
 }
 
 }  // namespace zr

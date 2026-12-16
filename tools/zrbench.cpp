@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // zrbench: compresses files to raw DEFLATE in memory and reports size and time.
 //
-//   zrbench [-i ITERATIONS] [-d MATCH_DEPTH] FILE...
+//   zrbench [-i ITERATIONS] [-d MATCH_DEPTH] [-j THREADS] FILE...
 //
 // Prints one line per file: <path> TAB <input bytes> TAB <deflate bytes> TAB <seconds>.
 // Every result is verified by decompression; a mismatch is a fatal error.
@@ -30,16 +30,18 @@ int bench_main(const std::vector<std::string>& args) {
     zr::DeflateOptions options;
     std::vector<std::string> files;
     for (size_t i = 0; i < args.size(); ++i) {
-        if ((args[i] == "-i" || args[i] == "-d") && i + 1 < args.size()) {
+        if ((args[i] == "-i" || args[i] == "-d" || args[i] == "-j") && i + 1 < args.size()) {
             const unsigned value = static_cast<unsigned>(std::stoul(args[i + 1]));
-            (args[i] == "-i" ? options.iterations : options.match_depth) = value;
+            (args[i] == "-i"   ? options.iterations
+             : args[i] == "-d" ? options.match_depth
+                               : options.threads) = value;
             ++i;
         } else {
             files.push_back(args[i]);
         }
     }
     if (files.empty()) {
-        std::fputs("usage: zrbench [-i ITERATIONS] [-d MATCH_DEPTH] FILE...\n", stderr);
+        std::fputs("usage: zrbench [-i ITERATIONS] [-d MATCH_DEPTH] [-j THREADS] FILE...\n", stderr);
         return 1;
     }
 

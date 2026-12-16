@@ -2,15 +2,14 @@
 #include "png/optimize.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <exception>
-#include <mutex>
 #include <new>
 #include <optional>
 #include <thread>
 #include <unordered_map>
 
 #include "core/fast_deflate.hpp"
+#include "core/thread_pool.hpp"
 #include "png/filter.hpp"
 #include "png/image.hpp"
 #include "png/png_file.hpp"
@@ -325,32 +324,6 @@ std::vector<Representation> representations(const DecodedPng& png) {
     return reps;
 }
 
-// Runs fn(i) for i in [0, n) on up to `threads` threads; rethrows the first
-// exception.
-template <typename F>
-void parallel_for(size_t n, unsigned threads, F&& fn) {
-    std::atomic<size_t> next{0};
-    std::exception_ptr error;
-    std::mutex error_mutex;
-    auto worker = [&] {
-        for (size_t i; (i = next.fetch_add(1)) < n;) {
-            try {
-                fn(i);
-            } catch (...) {
-                std::lock_guard lock(error_mutex);
-                if (!error) error = std::current_exception();
-                next = n;
-            }
-        }
-    };
-    const unsigned count = static_cast<unsigned>(std::min<size_t>(threads, n));
-    std::vector<std::thread> pool;
-    for (unsigned t = 1; t < count; ++t) pool.emplace_back(worker);
-    worker();
-    for (std::thread& t : pool) t.join();
-    if (error) std::rethrow_exception(error);
-}
-
 OptimizeResult optimize(std::span<const uint8_t> file, const OptimizeOptions& options) {
     OptimizeResult result;
     DecodedPng png;
@@ -358,8 +331,13 @@ OptimizeResult optimize(std::span<const uint8_t> file, const OptimizeOptions& op
         result.error = err;
         return result;
     }
-    unsigned threads = options.threads;
-    if (threads == 0) threads = std::max(1u, std::thread::hardware_concurrency());
+    std::optional<ThreadPool> own_pool;
+    ThreadPool* pool = options.pool;
+    if (!pool) {
+        unsigned threads = options.threads;
+        if (threads == 0) threads = std::max(1u, std::thread::hardware_concurrency());
+        if (threads > 1) pool = &own_pool.emplace(threads - 1);
+    }
 
     std::vector<Representation> reps = representations(png);
     for (Representation& r : reps) r.overhead = assemble_png(r.image, png.meta, r.bkgd, {}).size();
@@ -376,9 +354,9 @@ OptimizeResult optimize(std::span<const uint8_t> file, const OptimizeOptions& op
         if (!reps[r].row_filters.empty()) cands.push_back({r, FilterStrategy::Original});
     }
     auto filtered_for = [&](const Candidate& c) {
-        return filter_image(reps[c.rep].image, c.strategy, reps[c.rep].row_filters);
+        return filter_image(reps[c.rep].image, c.strategy, reps[c.rep].row_filters, pool);
     };
-    parallel_for(cands.size(), threads, [&](size_t i) {
+    parallel_for(pool, cands.size(), [&](size_t i) {
         cands[i].estimate =
             fast_deflate_size(filtered_for(cands[i]), kEstimateLevel) + reps[cands[i].rep].overhead;
     });
@@ -403,7 +381,8 @@ OptimizeResult optimize(std::span<const uint8_t> file, const OptimizeOptions& op
     std::vector<std::vector<uint8_t>> zlib(finalists);
     DeflateOptions deflate = options.deflate;
     deflate.threads = 1;
-    parallel_for(finalists, threads,
+    deflate.pool = pool;
+    parallel_for(pool, finalists,
                  [&](size_t i) { zlib[i] = zlib_compress(filtered_for(cands[i]), deflate); });
     auto total = [&](size_t i) { return zlib[i].size() + reps[cands[i].rep].overhead; };
     size_t best = 0;

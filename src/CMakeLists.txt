@@ -10,6 +10,7 @@ add_library(zrcore STATIC
     core/inflate.cpp
     core/block_split.cpp
     core/cost_model.cpp
+    core/thread_pool.cpp
     # Highway: compiled once per SIMD target, dispatched at run time
     core/lz77_parse.cpp
     core/matches.cpp
@@ -19,8 +20,9 @@ add_library(zr::core ALIAS zrcore)
 target_include_directories(zrcore PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_BINARY_DIR}/generated")
+find_package(Threads REQUIRED)
 target_link_libraries(zrcore
-    PUBLIC zr::compile_options
+    PUBLIC zr::compile_options Threads::Threads
     PRIVATE hwy libdeflate::libdeflate_static)
 
 # --- ZIP container and archive recompression ---------------------------------------------
@@ -31,8 +33,6 @@ add_library(zrziplib STATIC
 )
 add_library(zr::zip ALIAS zrziplib)
 target_link_libraries(zrziplib PUBLIC zr::core)
-find_package(Threads REQUIRED)
-target_link_libraries(zrziplib PUBLIC Threads::Threads)
 if(NOT WIN32)
     # 64-bit file offsets on 32-bit systems
     target_compile_definitions(zrziplib PRIVATE _FILE_OFFSET_BITS=64)
@@ -41,12 +41,13 @@ endif()
 # --- PNG decoding, filtering and optimisation --------------------------------------------
 add_library(zrpnglib STATIC
     png/filter.cpp
+    png/filter_simd.cpp  # Highway, per SIMD target
     png/image.cpp
     png/optimize.cpp
     png/png_file.cpp
 )
 add_library(zr::png ALIAS zrpnglib)
-target_link_libraries(zrpnglib PUBLIC zr::core Threads::Threads)
+target_link_libraries(zrpnglib PUBLIC zr::core PRIVATE hwy)
 
 # --- Command-line support shared by zrzip and zrpng ---------------------------------------
 add_library(zrcli STATIC

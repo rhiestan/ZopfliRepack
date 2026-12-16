@@ -21,9 +21,13 @@ Goals:
   by decompressing it.
 * **Portable.** C++20; Windows, Linux and macOS; MSVC, GCC, Clang and AppleClang.
 
-> **Status: early development.** The build, CI, DEFLATE encoder and
-> command-line front end are in place; the optimising engine, ZIP and PNG
-> support follow.
+> **Status: early development.** `zrzip` and `zrpng` work and are tested on
+> every platform; expect changes before a first release.
+
+On the Canterbury corpus and a few other files (15 iterations), the output is
+about 0.2% smaller than Zopfli's, 3.5x as fast on one thread and about 10x on
+32 threads. The [Benchmark workflow](.github/workflows/bench.yml) measures this
+on every push to `main`.
 
 ## Usage
 
