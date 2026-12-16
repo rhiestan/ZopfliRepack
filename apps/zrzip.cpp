@@ -8,6 +8,7 @@
 #include <system_error>
 
 #include "cli/utf8.hpp"
+#include "output_file.hpp"
 #include "tool_main.hpp"
 #include "zip/io.hpp"
 #include "zip/recompress.hpp"
@@ -41,17 +42,6 @@ const char* action_name(zr::zip::EntryAction a) {
     return "?";
 }
 
-// A temporary file next to `target`, which is not in use yet.
-fs::path temp_path_for(const fs::path& target) {
-    for (unsigned n = 0;; ++n) {
-        fs::path p = target;
-        p += n == 0 ? std::string(".zrtmp") : ".zrtmp" + std::to_string(n);
-        std::error_code ec;
-        if (!fs::exists(p, ec) && !ec) return p;
-        if (n > 1000) return p;
-    }
-}
-
 struct Totals {
     uint64_t input = 0;
     uint64_t output = 0;
@@ -83,22 +73,14 @@ bool process_file(const fs::path& input, const Options& options, Totals& totals)
         };
     }
 
-    // In place, a symbolic link stays a link: its target is rewritten.
-    fs::path target = options.output ? *options.output : input;
-    {
-        std::error_code ec;
-        if (!options.output && fs::is_symlink(input, ec)) {
-            const fs::path resolved = fs::canonical(input, ec);
-            if (!ec) target = resolved;
-        }
-    }
+    const fs::path target = zr::app::resolve_target(input, options.output ? &*options.output : nullptr);
     fs::path temp;
     zr::zip::RecompressResult result;
     if (options.dry_run) {
         zr::zip::CountingSink sink;
         result = zr::zip::recompress_archive(in, archive, sink, ropts);
     } else {
-        temp = temp_path_for(target);
+        temp = zr::app::temp_path_for(target);
         zr::zip::FileSink sink;
         if (!sink.create(temp)) {
             print_error(temp, "cannot create file");
@@ -136,20 +118,9 @@ bool process_file(const fs::path& input, const Options& options, Totals& totals)
     const bool write = !options.dry_run && (options.output || smaller);
     if (!options.dry_run && !write) discard_temp();
     if (write) {
-#ifndef _WIN32
-        // On Windows this would only carry over the read-only attribute, which
-        // would then block the rename.
-        const auto status = fs::status(input, ec);
-        if (!ec) fs::permissions(temp, status.permissions(), ec);
-#endif
-        if (options.keep_time) {
-            const auto time = fs::last_write_time(input, ec);
-            if (!ec) fs::last_write_time(temp, time, ec);
-        }
-        fs::rename(temp, target, ec);
-        if (ec) {
-            discard_temp();
-            print_error(target, "cannot replace file: " + ec.message());
+        if (std::string err = zr::app::commit_output(temp, input, target, options.keep_time);
+            !err.empty()) {
+            print_error(target, err);
             return false;
         }
     }

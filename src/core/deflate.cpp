@@ -64,12 +64,22 @@ public:
     void compress(size_t begin, size_t end, bool final, BitWriter& out) {
         find_matches(input_, begin, end, MatchFinderParams{options_.match_depth}, matches_);
 
-        // First parse.
+        // First parse: from the fixed code, then under its own statistics; or
+        // under the statistics of all bytes as literals, whichever is smaller.
         std::vector<Token> first;
         optimal_parse(input_, begin, end, matches_, CostModel::fixed(), ws_, first);
         const CostModel model = CostModel::from_counts(SymbolCounts::of(first));
         first.clear();
         optimal_parse(input_, begin, end, matches_, model, ws_, first);
+        {
+            SymbolCounts literal_stats{};
+            for (size_t i = begin; i < end; ++i) ++literal_stats.litlen[input_[i]];
+            literal_stats.litlen[deflate::kEndOfBlock] = 1;
+            std::vector<Token> alt;
+            optimal_parse(input_, begin, end, matches_, CostModel::from_counts(literal_stats), ws_,
+                          alt);
+            if (block_bits(alt) < block_bits(first)) first.swap(alt);
+        }
 
         // Optimise each block of the first split.
         const std::vector<size_t> first_ends = split_blocks(first);
@@ -109,9 +119,25 @@ private:
                         std::vector<Token>& out) {
         std::vector<Token> best(initial.begin(), initial.end());
         uint64_t best_bits = block_bits(best);
-        SymbolCounts stats = SymbolCounts::of(best);
         Rng rng(seed + 1);
         std::vector<Token> candidate;
+
+        // A second starting point: statistics of the bytes as literals only.
+        // On data with many cheap literals (e.g. filtered images) it leads to
+        // a better optimum than the match-heavy first parse.
+        {
+            SymbolCounts literal_stats{};
+            for (size_t i = begin; i < end; ++i) ++literal_stats.litlen[input_[i]];
+            literal_stats.litlen[deflate::kEndOfBlock] = 1;
+            optimal_parse(input_, begin, end, matches_, CostModel::from_counts(literal_stats), ws_,
+                          candidate);
+            const uint64_t bits = block_bits(candidate);
+            if (bits < best_bits) {
+                best_bits = bits;
+                best.swap(candidate);
+            }
+        }
+        SymbolCounts stats = SymbolCounts::of(best);
         unsigned stalled = 0;
 
         for (unsigned it = 0; it < options_.iterations; ++it) {

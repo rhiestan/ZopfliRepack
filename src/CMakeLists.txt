@@ -5,6 +5,7 @@ add_library(zrcore STATIC
     core/block_writer.cpp
     core/checksum.cpp
     core/deflate.cpp
+    core/fast_deflate.cpp
     core/huffman.cpp
     core/inflate.cpp
     core/block_split.cpp
@@ -36,6 +37,16 @@ if(NOT WIN32)
     # 64-bit file offsets on 32-bit systems
     target_compile_definitions(zrziplib PRIVATE _FILE_OFFSET_BITS=64)
 endif()
+
+# --- PNG decoding, filtering and optimisation --------------------------------------------
+add_library(zrpnglib STATIC
+    png/filter.cpp
+    png/image.cpp
+    png/optimize.cpp
+    png/png_file.cpp
+)
+add_library(zr::png ALIAS zrpnglib)
+target_link_libraries(zrpnglib PUBLIC zr::core Threads::Threads)
 
 # --- Command-line support shared by zrzip and zrpng ---------------------------------------
 add_library(zrcli STATIC
