@@ -1,7 +1,8 @@
 name: Benchmark
 
-# Size and speed against the reference Zopfli on the Canterbury corpus. Zopfli
-# is built from its own repository and only run as an external program.
+# Size and speed against the reference Zopfli on a deterministic synthetic
+# corpus. Zopfli is built from its own repository and only run as an external
+# program.
 on:
   push:
     branches: [main]
@@ -16,16 +17,14 @@ permissions:
 
 jobs:
   bench:
-    name: Canterbury corpus vs Zopfli
+    name: Synthetic corpus vs Zopfli
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
 
-      - name: Fetch corpus and reference Zopfli
+      - name: Generate corpus and fetch reference Zopfli
         run: |
-          mkdir -p "$RUNNER_TEMP/corpus/canterbury"
-          curl -fsSL --retry 3 https://corpus.canterbury.ac.nz/resources/cantrbry.tar.gz \
-            | tar -xz -C "$RUNNER_TEMP/corpus/canterbury"
+          python3 tools/bench/gen_corpus.py "$RUNNER_TEMP/corpus/synthetic"
           git clone --depth 1 --branch zopfli-1.0.3 https://github.com/google/zopfli.git "$RUNNER_TEMP/zopfli"
           make -C "$RUNNER_TEMP/zopfli" -j4 zopfli
 
@@ -37,10 +36,11 @@ jobs:
       - name: Benchmark
         run: |
           {
-            echo "### Canterbury corpus, 15 iterations, $(nproc) threads"
+            echo "### Synthetic corpus, 15 iterations, $(nproc) threads"
             echo
             python3 tools/bench/compare_zopfli.py \
               --zrbench build/tools/zrbench \
               --zopfli "$RUNNER_TEMP/zopfli/zopfli" \
-              --corpus "$RUNNER_TEMP/corpus/canterbury"
+              --jobs 1 \
+              --corpus "$RUNNER_TEMP/corpus/synthetic"
           } | tee -a "$GITHUB_STEP_SUMMARY"
