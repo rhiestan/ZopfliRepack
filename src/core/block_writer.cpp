@@ -23,7 +23,11 @@ constexpr unsigned codelen_extra_bits(unsigned symbol) {
 // is taken into account.
 void rle_code_lengths(std::span<const uint8_t> seq, bool use16, bool use17, bool use18,
                       std::vector<CodeLengthItem>& items) {
-    items.clear();
+    // Every item covers at least one entry, so seq.size() items suffice. Filling
+    // a sized buffer (instead of push_back) also avoids a GCC 13
+    // -Wstringop-overflow false positive.
+    items.resize(seq.size());
+    size_t k = 0;
     size_t i = 0;
     while (i < seq.size()) {
         const uint8_t value = seq[i];
@@ -34,25 +38,26 @@ void rle_code_lengths(std::span<const uint8_t> seq, bool use16, bool use17, bool
         if (value == 0) {
             while (use18 && run >= 11) {
                 const size_t n = std::min<size_t>(run, 138);
-                items.push_back({18, static_cast<uint8_t>(n - 11)});
+                items[k++] = CodeLengthItem{18, static_cast<uint8_t>(n - 11)};
                 run -= n;
             }
             while (use17 && run >= 3) {
                 const size_t n = std::min<size_t>(run, 10);
-                items.push_back({17, static_cast<uint8_t>(n - 3)});
+                items[k++] = CodeLengthItem{17, static_cast<uint8_t>(n - 3)};
                 run -= n;
             }
         } else {
-            items.push_back({value, 0});
+            items[k++] = CodeLengthItem{value, 0};
             --run;
             while (use16 && run >= 3) {
                 const size_t n = std::min<size_t>(run, 6);
-                items.push_back({16, static_cast<uint8_t>(n - 3)});
+                items[k++] = CodeLengthItem{16, static_cast<uint8_t>(n - 3)};
                 run -= n;
             }
         }
-        for (; run > 0; --run) items.push_back({value, 0});
+        for (; run > 0; --run) items[k++] = CodeLengthItem{value, 0};
     }
+    items.resize(k);
 }
 
 void write_tokens(BitWriter& out, std::span<const Token> tokens,
@@ -179,9 +184,10 @@ bool rle_optimal(std::span<const uint8_t> seq, const CodeLengthCode& cl,
         }
     }
     if (best[n].cost == kInf) return false;
-    items.clear();
-    for (size_t t = n; t > 0; t -= best[t].len) items.push_back(best[t].item);
-    std::reverse(items.begin(), items.end());
+    size_t num_items = 0;
+    for (size_t t = n; t > 0; t -= best[t].len) ++num_items;
+    items.resize(num_items);
+    for (size_t t = n, k = num_items; t > 0; t -= best[t].len) items[--k] = best[t].item;
     return true;
 }
 

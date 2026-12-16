@@ -3,6 +3,7 @@
 
 #include <bit>
 #include <cassert>
+#include <span>
 #include <vector>
 
 namespace zr {
@@ -11,7 +12,7 @@ using namespace deflate;
 
 int32_t log2_fixed(uint64_t x) {
     assert(x >= 1);
-    const int msb = std::bit_width(x) - 1;
+    const int msb = static_cast<int>(std::bit_width(x)) - 1;
     // Mantissa in [1, 2) as Q1.31.
     uint64_t m = msb >= 31 ? x >> (msb - 31) : x << (31 - msb);
     int32_t result = msb << kCostShift;
@@ -40,14 +41,13 @@ int64_t xlog2x_fixed(uint64_t x) {
 namespace {
 
 // -log2(count / total), with count 0 treated as 0.5. Doubling both avoids fractions.
-template <size_t N>
-void entropy_costs(const std::array<uint64_t, N>& counts, size_t num_symbols,
-                   std::array<int32_t, N>& out) {
+void entropy_costs(std::span<const uint64_t> counts, std::span<int32_t> out) {
+    assert(out.size() == counts.size());
     uint64_t total = 0;
-    for (size_t s = 0; s < num_symbols; ++s) total += counts[s];
+    for (uint64_t c : counts) total += c;
     if (total == 0) total = 1;
     const int32_t log_total = log2_fixed(total);
-    for (size_t s = 0; s < num_symbols; ++s) {
+    for (size_t s = 0; s < counts.size(); ++s) {
         out[s] = log_total - (counts[s] ? log2_fixed(counts[s]) : 0);
     }
 }
@@ -78,9 +78,11 @@ CostModel CostModel::fixed() {
 CostModel CostModel::from_counts(const SymbolCounts& counts) {
     CostModel m;
     std::array<int32_t, kNumLitLenSymbols> ll{};
-    entropy_costs(counts.litlen, kNumUsableLitLenSymbols, ll);
+    entropy_costs(std::span(counts.litlen).first(kNumUsableLitLenSymbols),
+                  std::span(ll).first(kNumUsableLitLenSymbols));
     std::array<int32_t, kNumDistSymbols> d{};
-    entropy_costs(counts.dist, kNumUsableDistSymbols, d);
+    entropy_costs(std::span(counts.dist).first(kNumUsableDistSymbols),
+                  std::span(d).first(kNumUsableDistSymbols));
 
     for (unsigned b = 0; b < 256; ++b) m.literal[b] = ll[b];
     fill_lengths(ll.data(), m);
