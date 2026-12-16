@@ -1,5 +1,8 @@
 foreach(tool IN ITEMS zrzip zrpng)
     add_executable(${tool} ${tool}.cpp)
     target_link_libraries(${tool} PRIVATE zr::cli)
+    if(tool STREQUAL "zrzip")
+        target_link_libraries(${tool} PRIVATE zr::zip)
+    endif()
     install(TARGETS ${tool} RUNTIME DESTINATION bin)
 endforeach()

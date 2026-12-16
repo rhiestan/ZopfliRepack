@@ -22,6 +22,21 @@ target_link_libraries(zrcore
     PUBLIC zr::compile_options
     PRIVATE hwy libdeflate::libdeflate_static)
 
+# --- ZIP container and archive recompression ---------------------------------------------
+add_library(zrziplib STATIC
+    zip/io.cpp
+    zip/recompress.cpp
+    zip/zip_format.cpp
+)
+add_library(zr::zip ALIAS zrziplib)
+target_link_libraries(zrziplib PUBLIC zr::core)
+find_package(Threads REQUIRED)
+target_link_libraries(zrziplib PUBLIC Threads::Threads)
+if(NOT WIN32)
+    # 64-bit file offsets on 32-bit systems
+    target_compile_definitions(zrziplib PRIVATE _FILE_OFFSET_BITS=64)
+endif()
+
 # --- Command-line support shared by zrzip and zrpng ---------------------------------------
 add_library(zrcli STATIC
     cli/options.cpp
