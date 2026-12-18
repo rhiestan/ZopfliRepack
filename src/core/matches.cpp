@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <memory>
 
 #include "core/deflate_tables.hpp"
 #include "core/thread_pool.hpp"
@@ -41,7 +42,9 @@ public:
         : base_(base),
           max_depth_(max_depth),
           head_(size_t{1} << kHashBits, kNil),
-          child_(2 * (size_t{kSlotMask} + 1), kNil) {}
+          // Not cleared: a node's two slots are written when it is inserted,
+          // before any walk can reach it.
+          child_(new uint32_t[2 * (size_t{kSlotMask} + 1)]) {}
 
     // Walks the tree for position p, appending matches of increasing length to
     // `found`. With `insert`, p also becomes the new root of its bucket; this
@@ -111,7 +114,7 @@ private:
     const uint8_t* base_;
     unsigned max_depth_;
     std::vector<uint32_t> head_;
-    std::vector<uint32_t> child_;
+    std::unique_ptr<uint32_t[]> child_;
 };
 
 // Reduces matches (sorted by length) to those that are not dominated by a

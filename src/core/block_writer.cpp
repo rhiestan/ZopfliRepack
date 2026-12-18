@@ -2,6 +2,7 @@
 #include "core/block_writer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 
 #include "core/cost_model.hpp"
@@ -324,6 +325,14 @@ void build_header_for(const SymbolCounts& counts, bool quick, DynamicHeader& h) 
     encode_code_lengths(seq, quick, h);
 }
 
+uint64_t hash_counts(const SymbolCounts& counts) {
+    uint64_t h = counts.extra_bits * 0x9E3779B97F4A7C15ull;
+    auto mix = [&h](uint64_t v) { h = (h ^ v) * 0x100000001B3ull; };
+    for (uint64_t c : counts.litlen) mix(c);
+    for (uint64_t c : counts.dist) mix(c);
+    return h;
+}
+
 }  // namespace
 
 DynamicHeader build_dynamic_header(const SymbolCounts& counts) {
@@ -398,14 +407,78 @@ uint64_t fixed_block_bits(const SymbolCounts& counts) {
 }
 
 uint64_t dynamic_block_bits(const SymbolCounts& counts) {
+    // The search is costly and asked for the same counts again and again:
+    // iterations converge, and splitting, merging and writing re-check the
+    // same blocks. Remember the most recent results of this thread.
+    struct Entry {
+        uint64_t hash = 0;
+        uint64_t bits = 0;
+        SymbolCounts counts;
+    };
+    constexpr size_t kEntries = 16;
+    thread_local std::array<Entry, kEntries> cache{};
+    thread_local size_t used = 0, next = 0;
+
+    const uint64_t hash = hash_counts(counts);
+    for (size_t i = 0; i < used; ++i) {
+        const Entry& e = cache[i];
+        if (e.hash == hash && e.counts.extra_bits == counts.extra_bits &&
+            e.counts.litlen == counts.litlen && e.counts.dist == counts.dist) {
+            return e.bits;
+        }
+    }
     const DynamicHeader h = build_dynamic_header(counts);
-    return 3 + h.header_bits + data_bits(counts, h.litlen_lengths, h.dist_lengths);
+    const uint64_t bits = 3 + h.header_bits + data_bits(counts, h.litlen_lengths, h.dist_lengths);
+    cache[next] = Entry{hash, bits, counts};
+    next = (next + 1) % kEntries;
+    used = std::max(used, next == 0 ? kEntries : next);
+    return bits;
 }
 
 uint64_t dynamic_block_bits_estimate(const SymbolCounts& counts) {
     DynamicHeader h;
     build_header_for(counts, true, h);
     return 3 + h.header_bits + data_bits(counts, h.litlen_lengths, h.dist_lengths);
+}
+
+namespace {
+
+// Lower bound on the bits of `counts` under any prefix code: every used
+// symbol costs at least one bit, and on average at least the entropy.
+uint64_t code_bits_lower_bound(std::span<const uint64_t> counts) {
+    uint64_t total = 0;
+    int64_t sum_xlogx = 0;
+    for (uint64_t c : counts) {
+        total += c;
+        sum_xlogx += xlog2x_fixed(c);
+    }
+    if (total == 0) return 0;
+    // total * log2(total) - sum(c * log2(c)), in 1/kCostOneBit bits. The fixed
+    // point logs are rounded down by less than a unit each, which can raise the
+    // difference by up to `total` units; four per symbol is a safe margin.
+    const int64_t entropy = xlog2x_fixed(total) - sum_xlogx;
+    const int64_t margin = 4 * static_cast<int64_t>(total) + kCostOneBit;
+    const int64_t entropy_bits = std::max<int64_t>(0, (entropy - margin) / kCostOneBit);
+    return std::max(total, static_cast<uint64_t>(entropy_bits));
+}
+
+}  // namespace
+
+uint64_t dynamic_block_bits_lower_bound(const SymbolCounts& counts) {
+    // Block header (3), HLIT, HDIST and HCLEN (14), at least four 3-bit code
+    // length code lengths (12), and at least two code length symbols of one
+    // bit or more, since one covers at most 138 of the >= 258 code lengths.
+    constexpr uint64_t kMinHeaderBits = 3 + 14 + 12 + 2;
+    return kMinHeaderBits + counts.extra_bits +
+           code_bits_lower_bound(std::span(counts.litlen).first(kNumUsableLitLenSymbols)) +
+           code_bits_lower_bound(std::span(counts.dist).first(kNumUsableDistSymbols));
+}
+
+uint64_t smallest_block_bits(const SymbolCounts& counts, uint64_t bit_pos, size_t bytes,
+                             bool quick) {
+    const uint64_t simple = std::min(fixed_block_bits(counts), stored_block_bits(bit_pos, bytes));
+    if (dynamic_block_bits_lower_bound(counts) > simple) return simple;
+    return std::min(simple, quick ? dynamic_block_bits_estimate(counts) : dynamic_block_bits(counts));
 }
 
 uint64_t stored_block_bits(uint64_t bit_pos, size_t size) {
@@ -459,8 +532,12 @@ BlockType write_block(BitWriter& out, std::span<const Token> tokens,
                       std::span<const uint8_t> bytes, bool final) {
     const SymbolCounts counts = SymbolCounts::of(tokens);
     const uint64_t fixed = fixed_block_bits(counts);
-    const uint64_t dynamic = dynamic_block_bits(counts);
     const uint64_t stored = stored_block_bits(out.bit_size(), bytes.size());
+    // Skipping the code search where a dynamic block cannot win makes the
+    // same choice: dynamic then exceeds both, so it never ties either.
+    const uint64_t dynamic = dynamic_block_bits_lower_bound(counts) > std::min(fixed, stored)
+                                 ? UINT64_MAX
+                                 : dynamic_block_bits(counts);
 
     BlockType type = BlockType::Dynamic;
     if (fixed <= dynamic) type = BlockType::Fixed;

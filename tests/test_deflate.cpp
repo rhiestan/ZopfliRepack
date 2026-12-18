@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include <doctest/doctest.h>
 
+#include <algorithm>
+
 #include "core/block_writer.hpp"
 #include "core/checksum.hpp"
 #include "core/deflate.hpp"
 #include "core/inflate.hpp"
 #include "core/lz77_parse.hpp"
+#include "core/rng.hpp"
 #include "test_util.hpp"
 
 TEST_CASE("raw deflate round-trips the corpus") {
@@ -89,6 +92,33 @@ TEST_CASE("every block type round-trips and size estimates are exact") {
             const auto compressed = std::move(w).finish();
             CHECK(zr::verify_deflate(compressed, expected_output));
         }
+    }
+}
+
+TEST_CASE("the dynamic block lower bound never exceeds the exact size") {
+    // Random counts from a handful of symbols up to large blocks, flat and
+    // skewed, where the entropy term of the bound is tight.
+    zr::Rng rng(7);
+    for (unsigned round = 0; round < 400; ++round) {
+        CAPTURE(round);
+        zr::SymbolCounts counts;
+        const unsigned used = 1 + rng.below(round % 2 ? 286 : 8);
+        const uint32_t scale = round % 3 == 0 ? 3 : round % 3 == 1 ? 1000 : 1000000;
+        for (unsigned k = 0; k < used; ++k) {
+            const unsigned s = rng.below(zr::deflate::kNumUsableLitLenSymbols);
+            counts.litlen[s] += 1 + rng.below(scale) / (1 + k * (round % 4));
+        }
+        for (unsigned k = 0, d = rng.below(31); k < d; ++k) {
+            const unsigned s = rng.below(zr::deflate::kNumUsableDistSymbols);
+            counts.dist[s] += 1 + rng.below(scale);
+            counts.extra_bits += rng.below(14);
+        }
+        counts.litlen[zr::deflate::kEndOfBlock] = 1;
+        CHECK(zr::dynamic_block_bits_lower_bound(counts) <= zr::dynamic_block_bits(counts));
+        // The shortcut never changes the result.
+        CHECK(zr::smallest_block_bits(counts, 0, 1000) ==
+              std::min({zr::fixed_block_bits(counts), zr::dynamic_block_bits(counts),
+                        zr::stored_block_bits(0, 1000)}));
     }
 }
 

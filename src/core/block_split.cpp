@@ -170,8 +170,7 @@ uint64_t block_bits(std::span<const Token> tokens) {
     const SymbolCounts counts = SymbolCounts::of(tokens);
     size_t bytes = 0;
     for (Token t : tokens) bytes += t.span_length();
-    return std::min({fixed_block_bits(counts), dynamic_block_bits(counts),
-                     stored_block_bits(0, bytes)});
+    return smallest_block_bits(counts, 0, bytes);
 }
 
 uint64_t split_bits(std::span<const Token> tokens, std::span<const size_t> block_ends,
@@ -245,8 +244,7 @@ public:
             for (size_t i = a; i < b; ++i) add(c, bytes, tokens_[i]);
         }
         c.litlen[kEndOfBlock] = 1;
-        const uint64_t dynamic = quick ? dynamic_block_bits_estimate(c) : dynamic_block_bits(c);
-        return std::min({fixed_block_bits(c), dynamic, stored_block_bits(0, bytes)});
+        return smallest_block_bits(c, 0, bytes, quick);
     }
 
 private:

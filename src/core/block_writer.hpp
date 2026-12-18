@@ -44,6 +44,14 @@ uint64_t dynamic_block_bits(const SymbolCounts& counts);  // including the 3-bit
 // Close upper bound of dynamic_block_bits, much faster (plain code, quick
 // header encoding). For searches; decide on exact sizes.
 uint64_t dynamic_block_bits_estimate(const SymbolCounts& counts);
+// Never more than dynamic_block_bits, and cheap: the smallest possible header
+// plus the entropy of the symbols. Lets small blocks skip the code search
+// when a fixed or stored block is smaller anyway.
+uint64_t dynamic_block_bits_lower_bound(const SymbolCounts& counts);
+// min(fixed, dynamic, stored) for a block starting at `bit_pos`, with
+// `quick` using dynamic_block_bits_estimate for the dynamic size.
+uint64_t smallest_block_bits(const SymbolCounts& counts, uint64_t bit_pos, size_t bytes,
+                             bool quick = false);
 // Bits of `size` bytes as stored blocks starting at bit position `bit_pos`.
 uint64_t stored_block_bits(uint64_t bit_pos, size_t size);
 
