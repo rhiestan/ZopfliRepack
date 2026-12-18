@@ -204,4 +204,15 @@ TEST_CASE("corrupt archives are rejected") {
         recompress(bad, error);
         CHECK(error.find("CRC") != std::string::npos);
     }
+    SUBCASE("impossible uncompressed size") {
+        // 4 GiB claimed for 20 kB of data: refused without allocating 4 GiB.
+        auto bad = zip;
+        MemorySource src(bad);
+        Archive a;
+        REQUIRE(read_archive(src, a).empty());
+        const size_t cd = a.entries[0].data_offset + a.entries[0].compressed_size;
+        for (int i = 0; i < 4; ++i) bad[cd + 24 + static_cast<size_t>(i)] = 0xF0;
+        recompress(bad, error);
+        CHECK(error.find("cannot decompress") != std::string::npos);
+    }
 }

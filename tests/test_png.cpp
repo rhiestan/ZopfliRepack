@@ -545,6 +545,17 @@ TEST_CASE("png: decode_png rejects bad files") {
         CHECK(d.meta.before.size() == 1);
     }
 
+    // Sizes whose filtered length, height * (row bytes + 1), wraps past 2^64 to
+    // about 2 GiB: decoded naively, a 64-byte buffer received 8.5 GB rows.
+    const Bytes& idat = chunks[1].data;
+    rejects(build_png({{"IHDR", ihdr(1073807362, 2147352580, 16, kRgba)}, {"IDAT", idat}, {"IEND", {}}}),
+            "too large");
+    rejects(build_png({{"IHDR", ihdr(0x7FFFFFFF, 0x7FFFFFFF, 16, kRgba, 1)}, {"IDAT", idat}, {"IEND", {}}}),
+            "too large");
+    // 10 GB of pixels from a few bytes of data: refused without allocating it.
+    rejects(build_png({{"IHDR", ihdr(100000, 100000, 8, kGray)}, {"IDAT", idat}, {"IEND", {}}}),
+            "corrupt image data");
+
     Image pal = make_random(4, 4, kPalette, 8, 11);
     pal.palette.resize(2);
     pal.pixels[3] = 5;

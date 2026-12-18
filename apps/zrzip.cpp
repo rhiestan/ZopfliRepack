@@ -25,7 +25,8 @@ constexpr zr::cli::ToolInfo kTool{"zrzip", "ARCHIVE", "recompress ZIP archives t
 std::string utf8(const fs::path& p) { return zr::cli::path_to_utf8(p); }
 
 void print_error(const fs::path& path, const std::string& message) {
-    std::fprintf(stderr, "zrzip: %s: %s\n", utf8(path).c_str(), message.c_str());
+    std::fprintf(stderr, "zrzip: %s: %s\n", utf8(path).c_str(),
+                 zr::cli::printable(message).c_str());
 }
 
 double percent(uint64_t part, uint64_t whole) {
@@ -69,7 +70,8 @@ bool process_file(const fs::path& input, const Options& options, Totals& totals)
     if (options.verbosity == Verbosity::Verbose) {
         ropts.on_entry = [](const zr::zip::EntryReport& r) {
             std::printf("  %s %12" PRIu64 " -> %12" PRIu64 "  %s\n", action_name(r.action),
-                        r.old_compressed_size, r.new_compressed_size, r.entry->name.c_str());
+                        r.old_compressed_size, r.new_compressed_size,
+                        zr::cli::printable(r.entry->name).c_str());
         };
     }
 

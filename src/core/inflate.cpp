@@ -16,8 +16,14 @@ struct DecompressorDeleter {
 
 enum class Format { Raw, Zlib };
 
+constexpr size_t kMaxExpansion = 1032;
+
 std::optional<std::vector<uint8_t>> inflate(Format format, std::span<const uint8_t> compressed,
                                             size_t size) {
+    // DEFLATE expands by at most 1032:1 (a 258-byte match in two bits). A larger
+    // stated size is a corrupt or hostile header: refuse it before allocating.
+    if (size / kMaxExpansion > compressed.size() + 64) return std::nullopt;
+
     std::unique_ptr<libdeflate_decompressor, DecompressorDeleter> d(
         libdeflate_alloc_decompressor());
     if (!d) return std::nullopt;

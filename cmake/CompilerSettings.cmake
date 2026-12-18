@@ -27,4 +27,8 @@ else()
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
         target_link_options(zr_compile_options INTERFACE -fsanitize=address,undefined)
     endif()
+    if(ZR_FUZZ_ENGINE STREQUAL "libfuzzer")
+        # Coverage feedback for libFuzzer in all of ZopfliRepack's own code.
+        target_compile_options(zr_compile_options INTERFACE -fsanitize=fuzzer-no-link)
+    endif()
 endif()

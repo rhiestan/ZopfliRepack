@@ -2,6 +2,8 @@
 // Deterministic test data.
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -52,6 +54,15 @@ inline std::vector<uint8_t> text_like(size_t n, uint64_t seed) {
     return v;
 }
 
+// `block` written `times` times in a row. (Built with std::copy: GCC 11 gives a
+// false -Wstringop-overread for vector::insert of a vector's own size here.)
+inline std::vector<uint8_t> repeated(const std::vector<uint8_t>& block, size_t times) {
+    std::vector<uint8_t> v(block.size() * times);
+    for (size_t k = 0; k < times; ++k)
+        std::copy(block.begin(), block.end(), v.begin() + static_cast<std::ptrdiff_t>(k * block.size()));
+    return v;
+}
+
 // A collection of inputs covering the interesting cases for an encoder.
 inline std::vector<std::pair<std::string, std::vector<uint8_t>>> corpus() {
     std::vector<std::pair<std::string, std::vector<uint8_t>>> c;
@@ -65,21 +76,10 @@ inline std::vector<std::pair<std::string, std::vector<uint8_t>>> corpus() {
     c.emplace_back("random 65535", random_bytes(65535, 2));
     c.emplace_back("random 65536", random_bytes(65536, 3));
     c.emplace_back("text 300 KiB", text_like(300 * 1024, 4));
-    {
-        // Long-distance repetition near the window limit.
-        auto block = random_bytes(32768, 5);
-        std::vector<uint8_t> v = block;
-        v.insert(v.end(), block.begin(), block.end());
-        v.insert(v.end(), block.begin(), block.end());
-        c.emplace_back("repeat at distance 32768", std::move(v));
-    }
-    {
-        // Repetition just beyond the window: must not be referenced.
-        auto block = random_bytes(32769, 6);
-        std::vector<uint8_t> v = block;
-        v.insert(v.end(), block.begin(), block.end());
-        c.emplace_back("repeat at distance 32769", std::move(v));
-    }
+    // Long-distance repetition near the window limit.
+    c.emplace_back("repeat at distance 32768", repeated(random_bytes(32768, 5), 3));
+    // Repetition just beyond the window: must not be referenced.
+    c.emplace_back("repeat at distance 32769", repeated(random_bytes(32769, 6), 2));
     {
         // Mixed: incompressible, then text, then runs.
         auto v = random_bytes(50000, 7);

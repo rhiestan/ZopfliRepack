@@ -65,6 +65,13 @@ With Ninja, presets are available: `cmake --preset clang`, `gcc` or `msvc` (the
 latter from a Visual Studio developer prompt), then `cmake --build --preset <name>`
 and `ctest --preset <name>`.
 
+## Security
+
+Both tools read untrusted files. Their parsers are fuzzed with libFuzzer,
+AddressSanitizer and UndefinedBehaviorSanitizer (see [`fuzz/`](fuzz/README.md)),
+and the PNG reader has been reviewed against libpng's vulnerability history
+([docs/security.md](docs/security.md)).
+
 ## License
 
 MIT — see [LICENSE](LICENSE). ZopfliRepack contains no code from Zopfli or

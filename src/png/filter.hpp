@@ -49,7 +49,8 @@ std::vector<uint8_t> filter_image(const Image& image, FilterStrategy strategy,
                                   ThreadPool* pool = nullptr);
 
 // Reverses filtering of `rows` rows of `row_bytes` bytes each (input rows are
-// prefixed with their filter type). False on an invalid filter type.
+// prefixed with their filter type). False on an invalid filter type or if
+// `filtered` is too short.
 bool unfilter_rows(std::span<const uint8_t> filtered, size_t row_bytes, uint32_t rows,
                    unsigned bpp, uint8_t* out);
 

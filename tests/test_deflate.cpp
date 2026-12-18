@@ -110,6 +110,15 @@ TEST_CASE("verification rejects corrupt or mismatching streams") {
     CHECK_FALSE(zr::verify_deflate(compressed, other));
 }
 
+TEST_CASE("inflate refuses sizes DEFLATE cannot reach") {
+    // An empty stored block; a stated size of 1 TiB must fail without allocating it.
+    const std::vector<uint8_t> empty_block = {0x01, 0x00, 0x00, 0xFF, 0xFF};
+    CHECK(zr::inflate_raw(empty_block, 0).has_value());
+    CHECK_FALSE(zr::inflate_raw(empty_block, size_t{1} << 40).has_value());
+    const auto big = zr::deflate_compress(std::vector<uint8_t>(1 << 20, 0));
+    CHECK(zr::inflate_raw(big, 1 << 20).has_value());  // ~1000:1 is still accepted
+}
+
 TEST_CASE("checksums match known values") {
     const std::string s = "123456789";
     const std::span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());

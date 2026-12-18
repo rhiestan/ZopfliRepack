@@ -188,6 +188,7 @@ std::vector<uint8_t> filter_image(const Image& image, FilterStrategy strategy,
 bool unfilter_rows(std::span<const uint8_t> filtered, size_t row_bytes, uint32_t rows,
                    unsigned bpp, uint8_t* out) {
     const size_t n = row_bytes;
+    if (filtered.size() / (n + 1) < rows) return false;  // the caller sizes it; stay safe
     const std::vector<uint8_t> zeros(n, 0);
     for (uint32_t y = 0; y < rows; ++y) {
         const uint8_t* src = filtered.data() + y * (n + 1);

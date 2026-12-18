@@ -68,3 +68,14 @@ TEST_CASE("UTF-8 paths survive the round trip") {
     const std::string name = "B\xC3\xA4ume-\xE6\x97\xA5\xE6\x9C\xAC.png";  // "Bäume-日本.png"
     CHECK(zr::cli::path_to_utf8(zr::cli::path_from_utf8(name)) == name);
 }
+
+TEST_CASE("printable escapes control characters from file contents") {
+    using zr::cli::printable;
+    CHECK(printable("dir/file.txt") == "dir/file.txt");
+    CHECK(printable("a\x1b[2Jb") == "a\\x1b[2Jb");
+    CHECK(printable(std::string("x\0y\n", 4)) == "x\\x00y\\x0a");
+    CHECK(printable("\x7f") == "\\x7f");
+    CHECK(printable("caf\xc3\xa9") == "caf\xc3\xa9");          // UTF-8 text is kept
+    CHECK(printable("\xc2\x9b" "2J") == "\\xc2\\x9b2J");       // C1 control (CSI)
+    CHECK(printable("\xc2") == "\xc2");                         // truncated sequence kept
+}

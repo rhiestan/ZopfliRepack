@@ -75,22 +75,31 @@ std::string decode_pixels(std::span<const uint8_t> zlib_data, uint8_t interlace,
     const unsigned spp = image.channels();  // samples per pixel
     const unsigned depth = image.bit_depth;
 
-    // Size of the filtered data.
+    // Sizes of the filtered and the unfiltered data, checked for overflow: a
+    // width and height of up to 2^31 - 1 at 64 bits per pixel exceed 2^64.
+    const uint64_t limit = std::numeric_limits<size_t>::max() / 2;
+    auto row_bytes = [&](uint32_t w) { return (uint64_t{w} * image.bits_per_pixel() + 7) / 8; };
+    auto add_rows = [&](uint64_t& total, uint32_t rows, uint64_t bytes_per_row) {
+        if (bytes_per_row > limit / rows || rows * bytes_per_row > limit - total) return false;
+        total += rows * bytes_per_row;
+        return true;
+    };
     uint64_t expected = 0;
+    uint64_t pixel_bytes = 0;
+    if (!add_rows(pixel_bytes, image.height, row_bytes(image.width))) return "image too large";
     if (interlace == 0) {
-        expected = static_cast<uint64_t>(image.height) * (1 + image.row_bytes());
+        if (!add_rows(expected, image.height, 1 + row_bytes(image.width))) return "image too large";
     } else {
         for (const Pass& p : kAdam7) {
             const uint32_t w = pass_size(image.width, p.x0, p.dx);
             const uint32_t h = pass_size(image.height, p.y0, p.dy);
-            if (w && h) expected += static_cast<uint64_t>(h) * (1 + image.row_bytes_for(w));
+            if (w && h && !add_rows(expected, h, 1 + row_bytes(w))) return "image too large";
         }
     }
-    if (expected > std::numeric_limits<size_t>::max() / 2) return "image too large";
     auto filtered = inflate_zlib(zlib_data, static_cast<size_t>(expected));
     if (!filtered) return "corrupt image data";
 
-    image.pixels.assign(image.row_bytes() * image.height, 0);
+    image.pixels.assign(static_cast<size_t>(pixel_bytes), 0);
     if (interlace == 0) {
         if (!unfilter_rows(*filtered, image.row_bytes(), image.height, bpp, image.pixels.data())) {
             return "invalid filter type";
@@ -156,15 +165,17 @@ std::string decode_png(std::span<const uint8_t> file, DecodedPng& out) {
         const uint8_t* type = &file[pos + 4];
         if (len > kMaxChunk || file.size() - pos - 12 < len) return "truncated file";
         const uint8_t* data = type + 4;
-        if (crc32(std::span(type, size_t{len} + 4)) != get32be(data + len)) {
-            return "CRC error in chunk " + std::string(reinterpret_cast<const char*>(type), 4);
-        }
-        pos += 12 + size_t{len};
+        // The name is checked first: it appears in messages, so it must not
+        // carry control characters to the terminal.
         for (int i = 0; i < 4; ++i) {
             const uint8_t ch = type[i];
             if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'))) return "invalid chunk name";
         }
         const std::string name(reinterpret_cast<const char*>(type), 4);
+        if (crc32(std::span(type, size_t{len} + 4)) != get32be(data + len)) {
+            return "CRC error in chunk " + name;
+        }
+        pos += 12 + size_t{len};
 
         if (!have_ihdr) {
             if (name == "CgBI") return "Apple-specific PNG (CgBI) is not supported";

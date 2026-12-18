@@ -13,6 +13,10 @@ namespace zr::cli {
 std::filesystem::path path_from_utf8(std::string_view utf8);
 std::string path_to_utf8(const std::filesystem::path& path);
 
+// `text` from a file (a ZIP member name, say) made safe to print: control
+// characters, which a terminal could act on, become \xNN escapes.
+std::string printable(std::string_view text);
+
 // Program arguments (without argv[0]) as UTF-8 strings.
 using MainFunction = int (*)(const std::vector<std::string>& args);
 
