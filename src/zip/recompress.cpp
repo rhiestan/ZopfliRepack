@@ -96,11 +96,6 @@ private:
         cv_done_.notify_all();
     }
 
-    bool read_input(uint64_t offset, std::span<uint8_t> out) {
-        std::lock_guard lock(input_mutex_);
-        return in_.read_at(offset, out);
-    }
-
     bool copy_prefix() {
         std::vector<uint8_t> buf;
         for (uint64_t pos = 0; pos < archive_.prefix_size;) {
@@ -160,7 +155,7 @@ private:
             return std::nullopt;
         }
         std::vector<uint8_t> raw(static_cast<size_t>(e.compressed_size));
-        if (!read_input(e.data_offset, raw)) {
+        if (!in_.read_at(e.data_offset, raw)) {
             err = "cannot read data of " + e.name;
             return std::nullopt;
         }
@@ -292,7 +287,6 @@ private:
     const RecompressOptions& options_;
 
     ThreadPool* pool_ = nullptr;
-    std::mutex input_mutex_;
     std::mutex mutex_;  // guards everything below
     std::condition_variable cv_work_;
     std::condition_variable cv_done_;

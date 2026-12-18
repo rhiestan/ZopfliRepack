@@ -36,15 +36,43 @@ namespace zr {
 namespace HWY_NAMESPACE {
 
 class BinaryTreeMatchFinder {
+    static constexpr unsigned kHashBits = 16;
+    // Two window sizes, so a node's slot is never reused while it is in reach.
+    static constexpr uint32_t kSlotMask = 2 * deflate::kWindowSize - 1;
+
 public:
-    // `base` points at the start of the history; all positions are relative to it.
-    BinaryTreeMatchFinder(const uint8_t* base, unsigned max_depth)
-        : base_(base),
-          max_depth_(max_depth),
-          head_(size_t{1} << kHashBits, kNil),
-          // Not cleared: a node's two slots are written when it is inserted,
-          // before any walk can reach it.
-          child_(new uint32_t[2 * (size_t{kSlotMask} + 1)]) {}
+    static constexpr uint32_t kNil = 0xFFFFFFFFu;
+    static constexpr size_t kHeadSize = size_t{1} << kHashBits;
+
+    // The tables, kept per thread: allocating and clearing them for every
+    // call costs more than the whole search on small inputs. Between calls
+    // every head entry is kNil. Child slots need no clearing: a node's two
+    // slots are written when it is inserted, before any walk can reach it.
+    struct Tables {
+        std::vector<uint32_t> head;
+        std::unique_ptr<uint32_t[]> child;
+        bool clean = false;  // false: head must be cleared before use
+    };
+    static Tables& tables() {
+        thread_local Tables t;
+        if (!t.child) t.child.reset(new uint32_t[2 * (size_t{kSlotMask} + 1)]);
+        return t;
+    }
+
+    // `base` points at the start of the history; all positions are relative to
+    // it. `tables` must have every head entry at kNil.
+    BinaryTreeMatchFinder(const uint8_t* base, unsigned max_depth, Tables& tables)
+        : base_(base), max_depth_(max_depth), head_(tables.head.data()), child_(tables.child.get()) {}
+
+    // Empties the buckets of positions [0, inserted_end), restoring an all-kNil head.
+    void clear_buckets(size_t inserted_end) {
+        for (size_t p = 0; p < inserted_end; ++p) head_[hash(base_ + p)] = kNil;
+    }
+
+    static uint32_t hash(const uint8_t* p) {
+        const uint32_t v = uint32_t{p[0]} | (uint32_t{p[1]} << 8) | (uint32_t{p[2]} << 16);
+        return (v * 0x9E3779B1u) >> (32 - kHashBits);
+    }
 
     // Walks the tree for position p, appending matches of increasing length to
     // `found`. With `insert`, p also becomes the new root of its bucket; this
@@ -99,22 +127,13 @@ public:
     }
 
 private:
-    static constexpr uint32_t kNil = 0xFFFFFFFFu;
-    static constexpr unsigned kHashBits = 16;
-    // Two window sizes, so a node's slot is never reused while it is in reach.
-    static constexpr uint32_t kSlotMask = 2 * deflate::kWindowSize - 1;
-
-    static uint32_t hash(const uint8_t* p) {
-        const uint32_t v = uint32_t{p[0]} | (uint32_t{p[1]} << 8) | (uint32_t{p[2]} << 16);
-        return (v * 0x9E3779B1u) >> (32 - kHashBits);
-    }
     uint32_t& left(uint32_t p) { return child_[2 * (p & kSlotMask)]; }
     uint32_t& right(uint32_t p) { return child_[2 * (p & kSlotMask) + 1]; }
 
     const uint8_t* base_;
     unsigned max_depth_;
-    std::vector<uint32_t> head_;
-    std::unique_ptr<uint32_t[]> child_;
+    uint32_t* head_;
+    uint32_t* child_;
 };
 
 // Reduces matches (sorted by length) to those that are not dominated by a
@@ -145,7 +164,10 @@ void FindMatches(const uint8_t* input, size_t input_size, size_t begin, size_t e
     // Positions from here on have fewer than kMaxMatch bytes left: not inserted.
     const size_t tail = size >= kMaxMatch ? size - kMaxMatch + 1 : 0;
 
-    BinaryTreeMatchFinder finder(base, params.max_depth);
+    BinaryTreeMatchFinder::Tables& tables = BinaryTreeMatchFinder::tables();
+    if (!tables.clean) tables.head.assign(BinaryTreeMatchFinder::kHeadSize, BinaryTreeMatchFinder::kNil);
+    tables.clean = false;  // stays false if anything below throws
+    BinaryTreeMatchFinder finder(base, params.max_depth, tables);
     std::vector<Match> found, scratch;
 
     for (size_t p = 0; p < begin - history; ++p) {
@@ -191,6 +213,14 @@ void FindMatches(const uint8_t* input, size_t input_size, size_t begin, size_t e
         }
         for (const Match& m : found) out.add(m);
         out.finish_position();
+    }
+
+    // Positions below min(tail, rel_end) were inserted. Resetting their buckets
+    // is cheaper than clearing the whole head, unless there are many.
+    const size_t inserted_end = std::min(tail, rel_end);
+    if (inserted_end < BinaryTreeMatchFinder::kHeadSize / 4) {
+        finder.clear_buckets(inserted_end);
+        tables.clean = true;
     }
 }
 

@@ -4,6 +4,21 @@
 #include <algorithm>
 #include <cstring>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace zr::zip {
 
 namespace {
@@ -15,27 +30,6 @@ std::FILE* open_file(const std::filesystem::path& path, bool write) {
 #else
     return std::fopen(path.c_str(), write ? "wb" : "rb");
 #endif
-}
-
-bool seek(std::FILE* f, uint64_t offset) {
-#ifdef _WIN32
-    return _fseeki64(f, static_cast<long long>(offset), SEEK_SET) == 0;
-#else
-    return fseeko(f, static_cast<off_t>(offset), SEEK_SET) == 0;
-#endif
-}
-
-bool file_size(std::FILE* f, uint64_t& size) {
-#ifdef _WIN32
-    if (_fseeki64(f, 0, SEEK_END) != 0) return false;
-    const long long end = _ftelli64(f);
-#else
-    if (fseeko(f, 0, SEEK_END) != 0) return false;
-    const off_t end = ftello(f);
-#endif
-    if (end < 0) return false;
-    size = static_cast<uint64_t>(end);
-    return true;
 }
 
 }  // namespace
@@ -53,28 +47,87 @@ bool MemorySink::write(std::span<const uint8_t> data) {
 
 FileSource::~FileSource() { close(); }
 
+#ifdef _WIN32
+
 bool FileSource::open(const std::filesystem::path& path) {
     close();
-    file_ = open_file(path, false);
-    if (!file_) return false;
-    if (!file_size(file_, size_)) {
-        close();
+    // The same sharing as fopen: others may read and write meanwhile.
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(h, &size) || size.QuadPart < 0) {
+        CloseHandle(h);
         return false;
     }
+    handle_ = h;
+    size_ = static_cast<uint64_t>(size.QuadPart);
     return true;
 }
 
 void FileSource::close() {
-    if (file_) std::fclose(file_);
-    file_ = nullptr;
+    if (handle_) CloseHandle(static_cast<HANDLE>(handle_));
+    handle_ = nullptr;
     size_ = 0;
 }
 
 bool FileSource::read_at(uint64_t offset, std::span<uint8_t> out) {
-    if (!file_ || offset > size_ || out.size() > size_ - offset) return false;
-    if (out.empty()) return true;
-    return seek(file_, offset) && std::fread(out.data(), 1, out.size(), file_) == out.size();
+    if (!handle_ || offset > size_ || out.size() > size_ - offset) return false;
+    size_t done = 0;
+    while (done < out.size()) {
+        const DWORD want =
+            static_cast<DWORD>(std::min<size_t>(out.size() - done, DWORD{1} << 30));
+        const uint64_t at = offset + done;
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(at);
+        ov.OffsetHigh = static_cast<DWORD>(at >> 32);
+        DWORD got = 0;
+        if (!ReadFile(static_cast<HANDLE>(handle_), out.data() + done, want, &got, &ov) ||
+            got == 0) {
+            return false;
+        }
+        done += got;
+    }
+    return true;
 }
+
+#else
+
+bool FileSource::open(const std::filesystem::path& path) {
+    close();
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        ::close(fd);
+        return false;
+    }
+    fd_ = fd;
+    size_ = static_cast<uint64_t>(st.st_size);
+    return true;
+}
+
+void FileSource::close() {
+    if (fd_ >= 0) ::close(fd_);
+    fd_ = -1;
+    size_ = 0;
+}
+
+bool FileSource::read_at(uint64_t offset, std::span<uint8_t> out) {
+    if (fd_ < 0 || offset > size_ || out.size() > size_ - offset) return false;
+    size_t done = 0;
+    while (done < out.size()) {
+        const ssize_t got = ::pread(fd_, out.data() + done,
+                                    std::min<size_t>(out.size() - done, size_t{1} << 30),
+                                    static_cast<off_t>(offset + done));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        done += static_cast<size_t>(got);
+    }
+    return true;
+}
+
+#endif
 
 FileSink::~FileSink() {
     if (file_) std::fclose(file_);

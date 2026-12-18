@@ -37,6 +37,11 @@ namespace {
 // Blocks smaller than this also get a parse tuned for the fixed code.
 constexpr size_t kTryFixedBelowBytes = 16 * 1024;
 
+// Chunks smaller than this are compressed on the calling thread alone: their
+// work is too short to pay for handing out tasks, and with many small inputs
+// (archive members) the other threads are busy with their own anyway.
+constexpr size_t kSerialBelowBytes = 4 * 1024;
+
 size_t bytes_of(std::span<const Token> tokens) {
     size_t n = 0;
     for (Token t : tokens) n += t.span_length();
@@ -73,14 +78,15 @@ public:
         : input_(input), options_(options), pool_(pool) {}
 
     ChunkResult compress(size_t begin, size_t end) const {
+        ThreadPool* const pool = end - begin < kSerialBelowBytes ? nullptr : pool_;
         MatchTable matches;
-        find_matches(input_, begin, end, MatchFinderParams{options_.match_depth}, matches, pool_);
+        find_matches(input_, begin, end, MatchFinderParams{options_.match_depth}, matches, pool);
         ParseWorkspace ws;
 
         // First parse: from the fixed code, then under its own statistics; or
         // under the statistics of all bytes as literals, whichever is smaller.
         std::vector<Token> first, alt;
-        parallel_for(pool_, 2, [&](size_t k) {
+        parallel_for(pool, 2, [&](size_t k) {
             if (k == 0) {
                 ParseWorkspace own;
                 optimal_parse(input_, begin, end, matches,
@@ -100,7 +106,7 @@ public:
             std::span<const Token> initial;
             std::vector<Token> out;
         };
-        const std::vector<size_t> first_ends = split_blocks(first, pool_);
+        const std::vector<size_t> first_ends = split_blocks(first, pool);
         std::vector<Job> jobs;
         size_t token_begin = 0, byte_pos = begin;
         for (size_t e : first_ends) {
@@ -115,10 +121,10 @@ public:
         std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             return jobs[a].end - jobs[a].begin > jobs[b].end - jobs[b].begin;
         });
-        parallel_for(pool_, jobs.size(), [&](size_t k) {
+        parallel_for(pool, jobs.size(), [&](size_t k) {
             const size_t i = order[k];
             Job& job = jobs[i];
-            optimize_block(matches, job.begin, job.end, job.initial, begin * 31 + i, job.out);
+            optimize_block(matches, job.begin, job.end, job.initial, begin * 31 + i, pool, job.out);
         });
 
         ChunkResult result;
@@ -130,14 +136,14 @@ public:
         // Merge where that helps, and also try a fresh split of the optimised
         // tokens; keep the smaller.
         std::vector<size_t> resplit;
-        parallel_for(pool_, 2, [&](size_t k) {
+        parallel_for(pool, 2, [&](size_t k) {
             if (k == 0) {
-                merge_blocks(result.tokens, result.ends, pool_);
+                merge_blocks(result.tokens, result.ends, pool);
             } else {
-                resplit = split_blocks(result.tokens, pool_);
+                resplit = split_blocks(result.tokens, pool);
             }
         });
-        if (split_bits(result.tokens, resplit, pool_) < split_bits(result.tokens, result.ends, pool_)) {
+        if (split_bits(result.tokens, resplit, pool) < split_bits(result.tokens, result.ends, pool)) {
             result.ends = resplit;
         }
         return result;
@@ -157,11 +163,11 @@ private:
     // which leads to a better optimum on data with many cheap literals (e.g.
     // filtered images). They run in parallel; the smaller result wins.
     void optimize_block(const MatchTable& matches, size_t begin, size_t end,
-                        std::span<const Token> initial, uint64_t seed,
+                        std::span<const Token> initial, uint64_t seed, ThreadPool* pool,
                         std::vector<Token>& out) const {
         std::vector<Token> chain[2];
         uint64_t bits[2];
-        parallel_for(pool_, 2, [&](size_t c) {
+        parallel_for(end - begin < kSerialBelowBytes ? nullptr : pool, 2, [&](size_t c) {
             ParseWorkspace ws;
             std::vector<Token> start;
             if (c == 0) {

@@ -5,7 +5,6 @@
 #include <array>
 #include <cassert>
 #include <utility>
-#include <vector>
 
 namespace zr {
 
@@ -102,38 +101,49 @@ void build_code_lengths(std::span<const uint64_t> freqs, unsigned max_bits,
     if (huffman_lengths(leaves, lengths) <= max_bits) return;
     std::fill(lengths.begin(), lengths.end(), uint8_t{0});
 
+    // Fixed-size storage: this runs very often (block size searches), and
+    // every list holds at most 2n - 2 < 2 * kMaxSymbols items.
     const size_t limit = 2 * n - 2;  // never more items are selected at any level
-    std::vector<std::vector<uint8_t>> is_leaf(max_bits);
-    std::vector<uint64_t> prev(n), cur;
-    for (size_t i = 0; i < n; ++i) prev[i] = leaves[i].weight;
-    is_leaf[0].assign(n, 1);
+    constexpr size_t kMaxItems = 2 * kMaxSymbols;
+    std::array<std::array<uint8_t, kMaxItems>, 16> is_leaf;
+    std::array<size_t, 16> level_size{};
+    std::array<uint64_t, kMaxItems> buf_a, buf_b;
+    uint64_t* prev = buf_a.data();
+    uint64_t* cur = buf_b.data();
+    size_t prev_size = n;
+    for (size_t i = 0; i < n; ++i) {
+        prev[i] = leaves[i].weight;
+        is_leaf[0][i] = 1;
+    }
+    level_size[0] = n;
 
     for (unsigned level = 1; level < max_bits; ++level) {
-        cur.clear();
-        auto& kinds = is_leaf[level];
-        kinds.clear();
-        const size_t num_packages = prev.size() / 2;
+        uint8_t* kinds = is_leaf[level].data();
+        size_t size = 0;
+        const size_t num_packages = prev_size / 2;
         size_t li = 0, pi = 0;
-        while (cur.size() < limit && (li < n || pi < num_packages)) {
+        while (size < limit && (li < n || pi < num_packages)) {
             const bool take_leaf =
                 pi == num_packages ||
                 (li < n && leaves[li].weight <= prev[2 * pi] + prev[2 * pi + 1]);
             if (take_leaf) {
-                cur.push_back(leaves[li++].weight);
-                kinds.push_back(1);
+                cur[size] = leaves[li++].weight;
+                kinds[size++] = 1;
             } else {
-                cur.push_back(prev[2 * pi] + prev[2 * pi + 1]);
+                cur[size] = prev[2 * pi] + prev[2 * pi + 1];
                 ++pi;
-                kinds.push_back(0);
+                kinds[size++] = 0;
             }
         }
+        level_size[level] = size;
         std::swap(prev, cur);
+        prev_size = size;
     }
 
-    size_t take = std::min(limit, is_leaf[max_bits - 1].size());
+    size_t take = std::min(limit, level_size[max_bits - 1]);
     assert(take == limit);
     for (unsigned level = max_bits; level-- > 0;) {
-        const auto& kinds = is_leaf[level];
+        const uint8_t* kinds = is_leaf[level].data();
         size_t num_leaves = 0;
         for (size_t i = 0; i < take; ++i) num_leaves += kinds[i];
         for (size_t i = 0; i < num_leaves; ++i) ++lengths[leaves[i].symbol];

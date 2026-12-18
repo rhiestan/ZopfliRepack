@@ -10,7 +10,7 @@
 
 namespace zr::zip {
 
-// Random-access input. Not thread-safe.
+// Random-access input. read_at may be called from several threads at once.
 class ByteSource {
 public:
     virtual ~ByteSource() = default;
@@ -73,7 +73,13 @@ public:
     [[nodiscard]] bool read_at(uint64_t offset, std::span<uint8_t> out) override;
 
 private:
-    std::FILE* file_ = nullptr;
+    // Positional reads (pread, or ReadFile with an offset) share no file
+    // position, so concurrent reads need no lock.
+#ifdef _WIN32
+    void* handle_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
     uint64_t size_ = 0;
 };
 
