@@ -38,6 +38,9 @@ FetchContent_Declare(highway
     URL https://github.com/google/highway/archive/refs/tags/1.4.0.tar.gz
     URL_HASH SHA256=e72241ac9524bb653ae52ced768b508045d4438726a303f10181a38f764a453c)
 
+# Both projects declare an old CMake minimum, which would make them ignore
+# CMAKE_MSVC_RUNTIME_LIBRARY (static runtime in release packages).
+set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
 FetchContent_MakeAvailable(libdeflate highway)
 zr_mark_includes_system(libdeflate_static)
 zr_mark_includes_system(hwy)
