@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(ZopfliRepack
-    VERSION 0.1.0
+    VERSION 0.1.1
     DESCRIPTION "Zopfli-class recompression of ZIP and PNG files"
     HOMEPAGE_URL "https://github.com/rhiestan/ZopfliRepack"
     LANGUAGES C CXX)
