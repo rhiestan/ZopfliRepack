@@ -23,16 +23,21 @@ jobs:
       matrix:
         include:
           # Windows: Visual Studio generator, so no developer prompt is needed.
+          # Packages are built with clang-cl, which produces faster code than
+          # MSVC here; both are tested. Static runtime: no VC++ redistributable.
           - name: Windows x64 / MSVC
             os: windows-latest
             cmake_args: -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
-            package: windows-x64
           - name: Windows x64 / clang-cl
             os: windows-latest
-            cmake_args: -A x64 -T ClangCL
+            cmake_args: -A x64 -T ClangCL -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+            package: windows-x64
           - name: Windows arm64 / MSVC
             os: windows-11-arm
             cmake_args: -A ARM64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          - name: Windows arm64 / clang-cl
+            os: windows-11-arm
+            cmake_args: -A ARM64 -T ClangCL -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
             package: windows-arm64
           # Linux
           - name: Linux x64 / GCC 10 (minimum)
